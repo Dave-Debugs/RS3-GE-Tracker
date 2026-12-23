@@ -47,6 +47,70 @@ def _msgbox(text: str, title: str, flags: int = 0x40) -> int:
         return 0
 
 
+def _fmt_remaining(seconds: int) -> str:
+    if seconds <= 0:
+        return "READY"
+    hrs = seconds // 3600
+    mins = (seconds % 3600) // 60
+    return f"{hrs}h {mins:02d}m"
+
+
+def sync_prices_tray(icon=None, item=None):
+    def _worker():
+        try:
+            req = urllib.request.Request(
+                "http://127.0.0.1:8000/api/status/collect-now",
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            msg = (
+                "Price sync cycle started."
+                if data.get("triggered")
+                else f"Sync not started: {data.get('reason', 'already running')}"
+            )
+            if icon is not None:
+                try:
+                    icon.notify(msg, "RS3 GE Tracker")
+                    return
+                except Exception:
+                    pass
+            _msgbox(msg, "RS3 GE Tracker", 0x40)
+        except Exception as e:
+            _msgbox(f"Could not trigger price sync:\n{e}", "Sync Error", 0x30)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def check_ge_slots_tray(icon=None, item=None):
+    def _worker():
+        try:
+            req = urllib.request.Request("http://127.0.0.1:8000/api/ge-slots/summary")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            slots = data.get("slots", [])
+            if not slots:
+                _msgbox("No active Grand Exchange offers tracked.", "GE Slot Timers", 0x40)
+                return
+            lines = [
+                f"Active Offers: {data.get('active_count', len(slots))} "
+                f"(Ready: {data.get('ready_count', 0)})",
+                "",
+            ]
+            for s in slots[:16]:
+                acc = s.get("account_name") or "Main"
+                rem = _fmt_remaining(int(s.get("limit_remaining_seconds") or 0))
+                lines.append(
+                    f"[{acc}] Slot #{s['slot_index']} ({s.get('offer_type', 'buy').upper()}): "
+                    f"{s.get('name', 'Item')} - {rem}"
+                )
+            _msgbox("\n".join(lines), "GE Slot Timers", 0x40)
+        except Exception as e:
+            _msgbox(f"Could not read GE slot timers:\n{e}", "GE Slot Timers", 0x30)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def check_updates_tray(icon=None, item=None):
     def _worker():
         try:
@@ -54,7 +118,7 @@ def check_updates_tray(icon=None, item=None):
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             if not data.get("update_available"):
-                cur = data.get("current_version", "1.3.0")
+                cur = data.get("current_version", "2.1.0")
                 _msgbox(
                     f"You are running the latest version of RS3 GE Tracker (v{cur}).",
                     "No Updates Available",
@@ -128,9 +192,11 @@ if __name__ == "__main__":
         icon = pystray.Icon(
             "RS3 GE Tracker",
             image,
-            "RS3 GE Tracker v1.3",
+            "RS3 GE Tracker v2.1",
             menu=pystray.Menu(
-                pystray.MenuItem("Open in Browser", open_browser, default=True),
+                pystray.MenuItem("Open RS3 GE Tracker", open_browser, default=True),
+                pystray.MenuItem("Sync Prices Now", sync_prices_tray),
+                pystray.MenuItem("Check GE Slot Timers", check_ge_slots_tray),
                 pystray.MenuItem("Check for Updates...", check_updates_tray),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Quit", quit_app),

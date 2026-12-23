@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { formatGP, formatGPExact } from "../lib/format";
+import Icon from "./Icons";
 
 interface Props {
   itemId?: number;
@@ -190,7 +191,7 @@ export default function ItemTooltip({
               className="tooltip-wiki-btn"
               onClick={(e) => e.stopPropagation()}
             >
-              📖 How to Obtain &amp; Drops (RS3 Wiki) ↗
+              RS3 Wiki <Icon name="external" size={11} />
             </a>
           </div>,
           document.body

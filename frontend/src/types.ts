@@ -1,3 +1,8 @@
+export type DealTier = "S" | "A" | "B" | "C";
+export type WorkspaceTab = "dashboard" | "scanner" | "radar" | "portfolio" | "recipes";
+export type SubChartMode = "none" | "volume" | "rsi" | "spread";
+export type ChartStyle = "line" | "candles";
+
 export interface SearchResult {
   item_id: number;
   name: string;
@@ -31,6 +36,12 @@ export interface TrackedItem {
   change_7d: number | null;
   trend: string;
   volume_24h: number;
+  est_fill_hours?: number | null;
+  liquidity_score?: number;
+  liquidity_rating?: "High" | "Medium" | "Low";
+  deal_score?: number;
+  deal_tier?: DealTier;
+  sparkline?: number[];
   last_updated: number | null;
   backfilled: boolean;
   group_name: string;
@@ -57,6 +68,8 @@ export interface FlipScannerItem {
   est_fill_hours?: number | null;
   liquidity_score?: number;
   liquidity_rating?: "High" | "Medium" | "Low";
+  deal_score?: number;
+  deal_tier?: DealTier;
   last_updated: number | null;
 }
 
@@ -82,6 +95,8 @@ export interface AlchScannerItem {
   est_fill_hours?: number | null;
   liquidity_score?: number;
   liquidity_rating?: "High" | "Medium" | "Low";
+  deal_score?: number;
+  deal_tier?: DealTier;
   last_updated: number | null;
 }
 
@@ -116,8 +131,119 @@ export interface ArbitrageRecipeItem {
   est_fill_hours?: number | null;
   liquidity_score?: number;
   liquidity_rating?: "High" | "Medium" | "Low";
+  deal_score?: number;
+  deal_tier?: DealTier;
   execution_mode: "patient" | "instant";
   ingredients: ArbitrageIngredient[];
+}
+
+export interface DecantScannerItem {
+  source_item_id: number;
+  source_name: string;
+  source_icon_url: string | null;
+  source_dose: number;
+  source_unit_cost: number;
+  source_buy_limit: number | null;
+  inputs_per_output: number;
+  flask_cost: number;
+  target_item_id: number;
+  target_name: string;
+  target_icon_url: string | null;
+  target_dose: number;
+  target_type: "vial4" | "flask6";
+  members: boolean;
+  input_cost: number;
+  output_price: number;
+  tax: number;
+  net_profit: number;
+  roi_pct: number;
+  max_outputs_4h: number;
+  limit_profit_4h: number;
+  volume_24h: number;
+  source_volume_24h: number;
+  est_fill_hours?: number | null;
+  liquidity_score?: number;
+  liquidity_rating?: "High" | "Medium" | "Low";
+  deal_score?: number;
+  deal_tier?: DealTier;
+  execution_mode: "patient" | "instant";
+  wiki_url: string;
+}
+
+export interface ShopRunItem {
+  id: string;
+  item_id: number;
+  name: string;
+  icon_url: string | null;
+  wiki_url: string;
+  category: string;
+  shops: string;
+  est_minutes: number;
+  shop_price: number;
+  ge_price: number;
+  tax_per_item: number;
+  net_unit_profit: number;
+  daily_qty: number;
+  daily_cost: number;
+  daily_tax: number;
+  daily_net_profit: number;
+  roi_pct: number;
+  gp_per_hour_est: number;
+  volume_24h: number;
+  members: boolean;
+  buy_limit: number | null;
+}
+
+export interface ShopRunsResponse {
+  execution_mode: "instant" | "patient";
+  total_daily_profit: number;
+  total_daily_cost: number;
+  profitable_count: number;
+  items: ShopRunItem[];
+  count: number;
+}
+
+export type MachineKey = "alcher" | "plank" | "tanner" | "potion";
+
+export interface InventionMachineItem {
+  item_id: number;
+  name: string;
+  icon_url: string | null;
+  input_item_id: number;
+  input_name: string;
+  input_icon_url: string | null;
+  input_label: string;
+  input_cost: number;
+  extra_cost: number;
+  output_price: number;
+  tax: number;
+  net_profit: number;
+  roi_pct: number;
+  hourly_profit: number;
+  daily_profit_24h: number;
+  volume_24h: number;
+  buy_limit: number | null;
+  members: boolean;
+  est_fill_hours?: number | null;
+  liquidity_score?: number;
+  liquidity_rating?: "High" | "Medium" | "Low";
+  deal_score?: number;
+  deal_tier?: DealTier;
+  wiki_url: string;
+}
+
+export interface InventionMachineResponse {
+  machine: MachineKey;
+  machine_name: string;
+  units_per_hour: number;
+  units_per_day: number;
+  charges_per_day: number;
+  divine_charge_price: number;
+  charge_cost_per_unit: number;
+  nature_rune_price?: number;
+  fire_rune_price?: number;
+  items: InventionMachineItem[];
+  count: number;
 }
 
 export interface PricePoint {
@@ -135,6 +261,12 @@ export interface BollingerPoint {
   lower: number;
 }
 
+export interface SpreadPoint {
+  timestamp: number;
+  gross: number;
+  net: number;
+}
+
 export interface PriceSeries {
   item_id: number;
   name: string;
@@ -143,6 +275,8 @@ export interface PriceSeries {
   points: PricePoint[];
   moving_averages: Record<string, { timestamp: number; value: number }[]>;
   bollinger_bands?: BollingerPoint[];
+  rsi_14?: { timestamp: number; value: number }[];
+  net_spread?: SpreadPoint[];
 }
 
 export interface ItemStats {
@@ -156,6 +290,8 @@ export interface ItemStats {
   median_7d: number | null;
   vwap_7d?: number | null;
   volatility_7d: number | null;
+  rsi_14?: number | null;
+  range_position_pct?: number | null;
   price_zscore?: number;
   volume_zscore?: number;
   anomaly_label?: string | null;
@@ -183,6 +319,7 @@ export interface Mover {
   previous_price?: number;
   change_pct?: number;
   volume_24h: number;
+  gp_turnover_24h?: number;
 }
 
 export interface MoversResponse {
@@ -190,6 +327,8 @@ export interface MoversResponse {
   gainers: Mover[];
   losers: Mover[];
   highest_volume: Mover[];
+  most_valuable?: Mover[];
+  flash_spreads?: FlipScannerItem[];
 }
 
 export interface StatusInfo {
@@ -209,6 +348,7 @@ export interface StatusInfo {
 export interface PortfolioItem {
   id: number;
   item_id: number;
+  account_name?: string;
   name: string;
   icon: string | null;
   icon_url?: string | null;
@@ -241,6 +381,7 @@ export interface PortfolioStats {
 export interface FlipHistoryRecord {
   id: number;
   item_id: number;
+  account_name?: string;
   name?: string;
   icon?: string | null;
   icon_url?: string | null;
@@ -262,7 +403,44 @@ export interface FlipHistoryResponse {
   win_rate_pct: number;
 }
 
+export interface PortfolioAnalyticsResponse {
+  equity_curve: {
+    id: number;
+    timestamp: number;
+    item_id: number;
+    name: string;
+    net_profit: number;
+    cumulative_profit: number;
+  }[];
+  daily_pnl: {
+    day_ts: number;
+    net_profit: number;
+    tax_paid: number;
+    trades: number;
+  }[];
+  top_items: {
+    item_id: number;
+    name: string;
+    icon_url?: string | null;
+    trades: number;
+    wins: number;
+    win_rate_pct: number;
+    net_profit: number;
+    tax_paid: number;
+  }[];
+  total_realized_profit: number;
+  total_tax_paid: number;
+  total_volume_gp: number;
+  trades_count: number;
+  win_rate_pct: number;
+  profit_factor: number;
+  avg_profit_per_trade: number;
+  best_trade: { item_id: number; name: string; net_profit: number; closed_at: number } | null;
+  worst_trade: { item_id: number; name: string; net_profit: number; closed_at: number } | null;
+}
+
 export interface GeSlot {
+  account_name?: string;
   slot_index: number;
   empty: boolean;
   item_id?: number;
@@ -328,6 +506,20 @@ export interface Recipe {
   ingredients: RecipeIngredient[];
 }
 
+export interface RecipeTemplateResponse {
+  output_item_id: number;
+  found: boolean;
+  ingredients: {
+    item_id: number;
+    qty: number;
+    name: string;
+    icon_url?: string | null;
+    buy_limit?: number | null;
+    high?: number | null;
+    low?: number | null;
+  }[];
+}
+
 export type AlertMetric = "either" | "high" | "low" | "net_margin" | "volume_24h";
 
 export interface Alert {
@@ -347,11 +539,30 @@ export interface Alert {
   latest_net_margin?: number | null;
 }
 
+export interface AlertEvent {
+  id: number;
+  alert_id: number | null;
+  event_type: "alert" | "slot_reset";
+  item_id: number | null;
+  item_name: string;
+  icon_url?: string | null;
+  title: string;
+  message: string;
+  triggered_at: number;
+  read: number | boolean;
+}
+
+export interface AlertEventsResponse {
+  events: AlertEvent[];
+  unread_count: number;
+}
+
 export interface Settings {
   update_interval_minutes: string;
   theme: string;
   default_chart_range: string;
   show_item_tooltips?: string;
+  sound_alerts?: string;
   user_agent: string;
   collector_autostart: string;
   discord_webhook_url?: string;

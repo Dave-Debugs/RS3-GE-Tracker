@@ -78,3 +78,32 @@ def test_downsample_keeps_endpoints():
     thinned = downsample(points, max_points=1000)
     assert len(thinned) == 1000
     assert thinned[0] == points[0] and thinned[-1] == points[-1]
+
+
+def test_compute_rsi_and_spread_series():
+    from app.db.repository import compute_deal_score, compute_ge_tax
+    from app.services.analytics import compute_rsi, compute_spread_series
+
+    rising = make_points(0, 3600, [100 + i * 2 for i in range(25)])
+    rsi = compute_rsi(rising, 14)
+    assert rsi
+    assert rsi[-1]["value"] > 90.0
+
+    falling = make_points(0, 3600, [200 - i * 2 for i in range(25)])
+    rsi_down = compute_rsi(falling, 14)
+    assert rsi_down
+    assert rsi_down[-1]["value"] < 10.0
+
+    pts = [
+        {"timestamp": 1000, "high_price": 105000, "low_price": 100000, "average_price": 102500},
+        {"timestamp": 2000, "high_price": 100000, "low_price": None, "average_price": 100000},
+    ]
+    spreads = compute_spread_series(pts, compute_ge_tax)
+    assert len(spreads) == 1
+    assert spreads[0]["gross"] == 5000.0
+    assert spreads[0]["net"] == 5000.0 - compute_ge_tax(105000)
+
+    tier_s = compute_deal_score(10000, 5.0, 95, 50_000_000, NOW - 100, NOW - 120, NOW)
+    assert tier_s["deal_tier"] == "S" and tier_s["deal_score"] >= 82
+    tier_c = compute_deal_score(0, 0.0, 50, 0)
+    assert tier_c == {"deal_score": 0, "deal_tier": "C"}

@@ -71,3 +71,37 @@ async def test_collection_run_log(repo):
     assert last["ok"] == 1 and last["inserted"] == 10
     succ = await repo.last_successful_run()
     assert succ["id"] == run_id
+
+
+async def test_fts5_search_and_sql_injection_safety(repo, mock_api):
+    extra = list(mock_api.mapping) + [
+        {"id": 6685, "name": "Saradomin brew (4)", "examine": "A healing potion.",
+         "members": True, "limit": 1000, "value": 1000, "highalch": 600,
+         "lowalch": 400, "icon": "Saradomin brew (4).png"},
+    ]
+    await repo.upsert_items(extra)
+
+    res = await repo.search_items("abyssal")
+    assert res and res[0]["item_id"] == 4151
+
+    punct = await repo.search_items("Saradomin brew (4)")
+    assert punct and punct[0]["item_id"] == 6685
+
+    sqli = await repo.search_items("'; DROP TABLE items; --")
+    assert isinstance(sqli, list)
+    assert await repo.item_count() == len(extra)
+
+
+async def test_event_bus_pubsub():
+    from app.services.events import EventBus
+
+    bus = EventBus(max_queue_size=2)
+    q = bus.subscribe()
+    bus.publish("cycle_complete", {"ok": True, "n": 1})
+    bus.publish("alert_triggered", {"item_id": 4151})
+    bus.publish("slot_reset", {"slot_index": 1})
+    assert q.qsize() == 2
+    first = q.get_nowait()
+    assert first["event"] == "alert_triggered"
+    bus.unsubscribe(q)
+    assert len(bus._subscribers) == 0

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -13,6 +14,11 @@ router = APIRouter(prefix="/api/movers", tags=["movers"])
 PERIODS = {"24h": 86400, "7d": 7 * 86400}
 MIN_PRICE = 100
 MIN_VOLUME_24H = 2000
+
+
+def _wiki_url(name: str) -> str:
+    return f"https://runescape.wiki/w/{quote(name.replace(' ', '_'))}"
+
 
 @router.get("")
 async def top_movers(
@@ -44,16 +50,13 @@ async def top_movers(
                         current[iid] = low
                 except (ValueError, TypeError):
                     continue
-        except Exception as e:
+        except Exception:
             pass
 
     past = await repo.avg_price_around(then, window=6 * 3600)
-
     if len(past) < 100:
-
         client = request.app.state.client
         try:
-
             bucket_ts = (then // 3600) * 3600
             _, api_data = await client.one_hour(bucket_ts)
             for iid_str, entry in api_data.items():
@@ -69,7 +72,7 @@ async def top_movers(
                         past[iid] = low
                 except (ValueError, TypeError):
                     continue
-        except Exception as e:
+        except Exception:
             pass
 
     volume = await repo.volume_since(now - 86400)
@@ -85,16 +88,47 @@ async def top_movers(
             or volume.get(iid, 0) < min_vol
         ):
             continue
-        changes.append((iid, price_now, price_then,
-                        (price_now - price_then) / price_then * 100))
+        changes.append((
+            iid,
+            price_now,
+            price_then,
+            (price_now - price_then) / price_then * 100,
+        ))
 
     changes.sort(key=lambda c: c[3])
     losers = changes[:limit]
     gainers = list(reversed(changes[-limit:]))
     vol_sorted = sorted(volume.items(), key=lambda kv: kv[1], reverse=True)[:limit]
 
-    ids = {c[0] for c in gainers + losers} | {iid for iid, _ in vol_sorted}
+    turnover = [
+        (iid, round(current[iid] * vol), vol)
+        for iid, vol in volume.items()
+        if iid in current and current[iid] > 0 and vol > 0
+    ]
+    turnover.sort(key=lambda x: x[1], reverse=True)
+    turnover_top = turnover[:limit]
+
+    ids = (
+        {c[0] for c in gainers + losers}
+        | {iid for iid, _ in vol_sorted}
+        | {iid for iid, _, _ in turnover_top}
+    )
     items = await repo.get_items(ids)
+
+    flash_rows = await repo.scan_flips(
+        min_price=MIN_PRICE,
+        min_volume=min_vol,
+        limit=limit,
+        sort_by="deal_score",
+    )
+    flash_spreads = [
+        {
+            **r,
+            "icon_url": icon_url(r.get("icon"), r["item_id"]),
+            "wiki_url": _wiki_url(r.get("name") or f"Item {r['item_id']}"),
+        }
+        for r in flash_rows
+    ]
 
     def fmt(iid: int, price_now: float, price_then: float, pct: float) -> dict:
         item = items.get(iid, {})
@@ -122,4 +156,16 @@ async def top_movers(
             }
             for iid, vol in vol_sorted
         ],
+        "most_valuable": [
+            {
+                "item_id": iid,
+                "name": items.get(iid, {}).get("name", f"Item {iid}"),
+                "icon_url": icon_url(items.get(iid, {}).get("icon"), iid),
+                "current_price": round(current[iid]) if iid in current else None,
+                "volume_24h": vol,
+                "gp_turnover_24h": gp_turn,
+            }
+            for iid, gp_turn, vol in turnover_top
+        ],
+        "flash_spreads": flash_spreads,
     }

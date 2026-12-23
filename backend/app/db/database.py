@@ -22,6 +22,27 @@ CREATE TABLE IF NOT EXISTS items (
     last_updated INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_items_name ON items(name COLLATE NOCASE);
+CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+    name,
+    description,
+    content='items',
+    content_rowid='item_id',
+    tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
+    INSERT INTO items_fts(rowid, name, description)
+    VALUES (new.item_id, new.name, COALESCE(new.description, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, name, description)
+    VALUES ('delete', old.item_id, old.name, COALESCE(old.description, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, name, description)
+    VALUES ('delete', old.item_id, old.name, COALESCE(old.description, ''));
+    INSERT INTO items_fts(rowid, name, description)
+    VALUES (new.item_id, new.name, COALESCE(new.description, ''));
+END;
 CREATE TABLE IF NOT EXISTS price_history (
     item_id       INTEGER NOT NULL,
     timestamp     INTEGER NOT NULL,
@@ -79,25 +100,43 @@ CREATE TABLE IF NOT EXISTS alerts (
     metric           TEXT NOT NULL DEFAULT 'either',
     cooldown_minutes INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_alerts_active ON alerts(active, item_id);
+CREATE TABLE IF NOT EXISTS alert_events (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    alert_id     INTEGER,
+    event_type   TEXT NOT NULL DEFAULT 'alert',
+    item_id      INTEGER,
+    item_name    TEXT NOT NULL,
+    title        TEXT NOT NULL,
+    message      TEXT NOT NULL,
+    triggered_at INTEGER NOT NULL,
+    read         INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_alert_events_ts ON alert_events(triggered_at DESC);
 CREATE TABLE IF NOT EXISTS portfolio (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     item_id            INTEGER NOT NULL,
     quantity           INTEGER NOT NULL DEFAULT 0,
-    buy_price_per_item INTEGER NOT NULL DEFAULT 0
+    buy_price_per_item INTEGER NOT NULL DEFAULT 0,
+    account_name       TEXT NOT NULL DEFAULT 'Main'
 );
+CREATE INDEX IF NOT EXISTS idx_portfolio_item ON portfolio(item_id);
 CREATE TABLE IF NOT EXISTS flip_history (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    item_id     INTEGER NOT NULL,
-    quantity    INTEGER NOT NULL DEFAULT 1,
-    buy_price   INTEGER NOT NULL DEFAULT 0,
-    sell_price  INTEGER NOT NULL DEFAULT 0,
-    tax_paid    INTEGER NOT NULL DEFAULT 0,
-    net_profit  INTEGER NOT NULL DEFAULT 0,
-    closed_at   INTEGER NOT NULL,
-    notes       TEXT
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id      INTEGER NOT NULL,
+    quantity     INTEGER NOT NULL DEFAULT 1,
+    buy_price    INTEGER NOT NULL DEFAULT 0,
+    sell_price   INTEGER NOT NULL DEFAULT 0,
+    tax_paid     INTEGER NOT NULL DEFAULT 0,
+    net_profit   INTEGER NOT NULL DEFAULT 0,
+    closed_at    INTEGER NOT NULL,
+    notes        TEXT,
+    account_name TEXT NOT NULL DEFAULT 'Main'
 );
+CREATE INDEX IF NOT EXISTS idx_flip_history_closed ON flip_history(closed_at DESC);
 CREATE TABLE IF NOT EXISTS ge_slots (
-    slot_index       INTEGER PRIMARY KEY CHECK(slot_index BETWEEN 1 AND 8),
+    account_name     TEXT NOT NULL DEFAULT 'Main',
+    slot_index       INTEGER NOT NULL CHECK(slot_index BETWEEN 1 AND 8),
     item_id          INTEGER NOT NULL,
     offer_type       TEXT NOT NULL DEFAULT 'buy',
     target_price     INTEGER NOT NULL DEFAULT 0,
@@ -107,7 +146,8 @@ CREATE TABLE IF NOT EXISTS ge_slots (
     started_at       INTEGER NOT NULL,
     limit_started_at INTEGER,
     alerted_reset    INTEGER NOT NULL DEFAULT 0,
-    notes            TEXT
+    notes            TEXT,
+    PRIMARY KEY (account_name, slot_index)
 );
 CREATE TABLE IF NOT EXISTS recipes (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -165,6 +205,62 @@ class Database:
         if "cooldown_minutes" not in alert_cols:
             await self.conn.execute("ALTER TABLE alerts ADD COLUMN cooldown_minutes INTEGER NOT NULL DEFAULT 0")
         await self.conn.commit()
+
+        cursor_port = await self.conn.execute("PRAGMA table_info(portfolio)")
+        port_cols = [row["name"] for row in await cursor_port.fetchall()]
+        if "account_name" not in port_cols:
+            await self.conn.execute("ALTER TABLE portfolio ADD COLUMN account_name TEXT NOT NULL DEFAULT 'Main'")
+
+        cursor_flip = await self.conn.execute("PRAGMA table_info(flip_history)")
+        flip_cols = [row["name"] for row in await cursor_flip.fetchall()]
+        if "account_name" not in flip_cols:
+            await self.conn.execute("ALTER TABLE flip_history ADD COLUMN account_name TEXT NOT NULL DEFAULT 'Main'")
+
+        cursor_slots = await self.conn.execute("PRAGMA table_info(ge_slots)")
+        slot_cols = [row["name"] for row in await cursor_slots.fetchall()]
+        if "account_name" not in slot_cols:
+            await self.conn.executescript(
+                """
+                CREATE TABLE ge_slots_v2 (
+                    account_name     TEXT NOT NULL DEFAULT 'Main',
+                    slot_index       INTEGER NOT NULL CHECK(slot_index BETWEEN 1 AND 8),
+                    item_id          INTEGER NOT NULL,
+                    offer_type       TEXT NOT NULL DEFAULT 'buy',
+                    target_price     INTEGER NOT NULL DEFAULT 0,
+                    buy_cost_ref     INTEGER,
+                    quantity         INTEGER NOT NULL DEFAULT 1,
+                    filled_qty       INTEGER NOT NULL DEFAULT 0,
+                    started_at       INTEGER NOT NULL,
+                    limit_started_at INTEGER,
+                    alerted_reset    INTEGER NOT NULL DEFAULT 0,
+                    notes            TEXT,
+                    PRIMARY KEY (account_name, slot_index)
+                );
+                INSERT INTO ge_slots_v2 (
+                    account_name, slot_index, item_id, offer_type, target_price, buy_cost_ref,
+                    quantity, filled_qty, started_at, limit_started_at, alerted_reset, notes
+                )
+                SELECT 'Main', slot_index, item_id, offer_type, target_price, buy_cost_ref,
+                       quantity, filled_qty, started_at, limit_started_at, alerted_reset, notes
+                FROM ge_slots;
+                DROP TABLE ge_slots;
+                ALTER TABLE ge_slots_v2 RENAME TO ge_slots;
+                """
+            )
+        await self.conn.commit()
+
+        item_cnt_row = await (await self.conn.execute("SELECT COUNT(*) FROM items")).fetchone()
+        item_cnt = int(item_cnt_row[0]) if item_cnt_row else 0
+        fts_cnt = 0
+        try:
+            fts_cnt_row = await (await self.conn.execute("SELECT COUNT(*) FROM items_fts_docsize")).fetchone()
+            fts_cnt = int(fts_cnt_row[0]) if fts_cnt_row else 0
+        except Exception:
+            fts_cnt = 0
+        if item_cnt > 0 and fts_cnt != item_cnt:
+            await self.conn.execute("INSERT INTO items_fts(items_fts) VALUES ('rebuild')")
+            await self.conn.commit()
+
         log.debug("Database schema ensured at %s", self.path)
 
     async def close(self) -> None:

@@ -67,6 +67,23 @@ async def create_alert(alert: AlertCreate, repo: Repository = Depends(get_repo))
     )
     return {"status": "ok", "id": alert_id}
 
+@router.get("/events")
+async def get_alert_events(repo: Repository = Depends(get_repo)) -> dict:
+    data = await repo.get_alert_events(limit=50)
+    for ev in data.get("events", []):
+        ev["icon_url"] = icon_url(ev.get("icon"), ev["item_id"]) if ev.get("item_id") else None
+    return data
+
+@router.post("/events/read")
+async def mark_alert_events_read(repo: Repository = Depends(get_repo)) -> dict:
+    updated = await repo.mark_alert_events_read()
+    return {"status": "ok", "marked_read": updated}
+
+@router.delete("/events")
+async def clear_alert_events(repo: Repository = Depends(get_repo)) -> dict:
+    deleted = await repo.clear_alert_events()
+    return {"status": "ok", "deleted": deleted}
+
 @router.put("/{alert_id}")
 async def update_alert(alert_id: int, alert: AlertUpdate, repo: Repository = Depends(get_repo)) -> dict:
     updated = await repo.update_alert(alert_id, alert.active)

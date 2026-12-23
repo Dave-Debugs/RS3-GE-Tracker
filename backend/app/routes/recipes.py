@@ -9,15 +9,26 @@ from .helpers import icon_url
 
 router = APIRouter(prefix="/api/recipes", tags=["recipes"])
 
+
 class IngredientAdd(BaseModel):
     item_id: int
     qty: int
+
 
 class RecipeCreate(BaseModel):
     name: str
     output_item_id: int
     output_qty: int
     ingredients: list[IngredientAdd]
+
+
+@router.get("/catalog/{item_id}")
+async def get_recipe_catalog_entry(item_id: int, repo: Repository = Depends(get_repo)) -> dict:
+    data = await repo.get_recipe_template(item_id)
+    for ing in data.get("ingredients", []):
+        ing["icon_url"] = icon_url(ing.get("icon"), ing["item_id"])
+    return data
+
 
 @router.get("")
 async def get_recipes(repo: Repository = Depends(get_repo)) -> dict:
@@ -29,6 +40,7 @@ async def get_recipes(repo: Repository = Depends(get_repo)) -> dict:
             ing["icon_url"] = icon_url(ing.get("icon"), ing["item_id"])
             ing["wiki_url"] = f"https://runescape.wiki/w/{ing['name'].replace(' ', '_')}"
     return {"recipes": recipes}
+
 
 @router.post("", status_code=201)
 async def create_recipe(data: RecipeCreate, repo: Repository = Depends(get_repo)) -> dict:
@@ -46,6 +58,7 @@ async def create_recipe(data: RecipeCreate, repo: Repository = Depends(get_repo)
         ingredients=[{"item_id": ing.item_id, "qty": ing.qty} for ing in data.ingredients],
     )
     return {"status": "ok", "id": recipe_id}
+
 
 @router.delete("/{recipe_id}")
 async def delete_recipe(recipe_id: int, repo: Repository = Depends(get_repo)) -> dict:

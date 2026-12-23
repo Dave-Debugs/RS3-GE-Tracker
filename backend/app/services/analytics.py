@@ -37,7 +37,6 @@ def price_at_or_before(points: list[dict], ts: int) -> float | None:
 
 
 def compute_vwap(points: list[dict]) -> float | None:
-    """Compute Volume-Weighted Average Price (VWAP) across points with positive volume."""
     weighted_sum = 0.0
     total_vol = 0
     fallback_prices: list[float] = []
@@ -58,7 +57,6 @@ def compute_vwap(points: list[dict]) -> float | None:
 
 
 def detect_anomalies(points: list[dict], z_threshold: float = 2.0) -> dict:
-    """Detect statistical price & volume anomalies using Z-scores against the window baseline."""
     prices = [float(p["average_price"]) for p in points if p.get("average_price") is not None]
     vols = [float(p.get("volume") or 0) for p in points if (p.get("volume") or 0) > 0]
 
@@ -95,6 +93,54 @@ def detect_anomalies(points: list[dict], z_threshold: float = 2.0) -> dict:
     }
 
 
+def compute_rsi(points: list[dict], period: int = 14) -> list[dict]:
+    values = [
+        (p["timestamp"], float(p["average_price"]))
+        for p in points if p.get("average_price") is not None
+    ]
+    if len(values) <= period:
+        return []
+    gains: list[float] = []
+    losses: list[float] = []
+    for i in range(1, period + 1):
+        delta = values[i][1] - values[i - 1][1]
+        gains.append(max(0.0, delta))
+        losses.append(max(0.0, -delta))
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+
+    def _rsi_val(ag: float, al: float) -> float:
+        if al == 0:
+            return 100.0 if ag > 0 else 50.0
+        rs = ag / al
+        return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+    out = [{"timestamp": values[period][0], "value": _rsi_val(avg_gain, avg_loss)}]
+    for i in range(period + 1, len(values)):
+        delta = values[i][1] - values[i - 1][1]
+        gain = max(0.0, delta)
+        loss = max(0.0, -delta)
+        avg_gain = ((avg_gain * (period - 1)) + gain) / period
+        avg_loss = ((avg_loss * (period - 1)) + loss) / period
+        out.append({"timestamp": values[i][0], "value": _rsi_val(avg_gain, avg_loss)})
+    return out
+
+
+def compute_spread_series(points: list[dict], tax_fn) -> list[dict]:
+    out: list[dict] = []
+    for p in points:
+        high = p.get("high_price")
+        low = p.get("low_price")
+        if high is None or low is None:
+            continue
+        high_f = float(high)
+        low_f = float(low)
+        gross = round(high_f - low_f, 2)
+        net = round(high_f - low_f - float(tax_fn(high_f)), 2)
+        out.append({"timestamp": p["timestamp"], "gross": gross, "net": net})
+    return out
+
+
 def compute_stats(points: list[dict], now: int) -> dict:
     prices = [p["average_price"] for p in points if p.get("average_price") is not None]
     if not prices:
@@ -102,7 +148,7 @@ def compute_stats(points: list[dict], now: int) -> dict:
             "current_price": None, "change_24h": None, "change_7d": None,
             "high_7d": None, "low_7d": None,
             "average_7d": None, "median_7d": None, "vwap_7d": None,
-            "volatility_7d": None,
+            "volatility_7d": None, "rsi_14": None, "range_position_pct": None,
             "price_zscore": 0.0, "volume_zscore": 0.0, "anomaly_label": None,
             "total_volume": 0, "points": 0,
         }
@@ -114,6 +160,14 @@ def compute_stats(points: list[dict], now: int) -> dict:
     volatility = (
         round(statistics.pstdev(returns) * 100, 3) if len(returns) > 1 else 0.0
     )
+    high_7d = max(prices)
+    low_7d = min(prices)
+    range_pos = (
+        round((current - low_7d) / (high_7d - low_7d) * 100, 1)
+        if high_7d > low_7d else 50.0
+    )
+    rsi_series = compute_rsi(points, 14)
+    rsi_latest = rsi_series[-1]["value"] if rsi_series else None
     anomalies = detect_anomalies(points)
     return {
         "current_price": current,
@@ -121,12 +175,14 @@ def compute_stats(points: list[dict], now: int) -> dict:
         "change_7d": pct_change(
             price_at_or_before(points, now - 7 * day) or prices[0], current
         ),
-        "high_7d": max(prices),
-        "low_7d": min(prices),
+        "high_7d": high_7d,
+        "low_7d": low_7d,
         "average_7d": round(statistics.fmean(prices), 2),
         "median_7d": round(statistics.median(prices), 2),
         "vwap_7d": compute_vwap(points),
         "volatility_7d": volatility,
+        "rsi_14": rsi_latest,
+        "range_position_pct": range_pos,
         "price_zscore": anomalies["price_zscore"],
         "volume_zscore": anomalies["volume_zscore"],
         "anomaly_label": anomalies["anomaly_label"],
@@ -170,7 +226,6 @@ def moving_average(points: list[dict], window_seconds: int) -> list[dict]:
 
 
 def bollinger_bands(points: list[dict], window_seconds: int, num_std: float = 2.0) -> list[dict]:
-    """Compute rolling Bollinger Bands (middle SMA, upper +2σ, lower -2σ)."""
     out = []
     values: list[tuple[int, float]] = [
         (p["timestamp"], float(p["average_price"]))
@@ -264,7 +319,6 @@ def merge_sources(points: list[dict]) -> list[dict]:
 
 
 def downsample(points: list[dict], max_points: int = 1100) -> list[dict]:
-    """Largest-Triangle-Three-Buckets (LTTB) downsampling preserving endpoints and peaks."""
     n = len(points)
     if max_points <= 2 or n <= max_points:
         return points

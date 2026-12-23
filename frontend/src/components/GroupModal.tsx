@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useToast } from "../context/ToastContext";
+import Icon from "./Icons";
 
 interface Props {
   open: boolean;
@@ -41,7 +42,9 @@ export default function GroupModal({ open, itemId = null, itemName = "", onClose
           <h2 style={{ margin: 0 }}>
             {isGroupOnly ? "New Item Group" : "Move to Item Group"}
           </h2>
-          <button className="icon-btn" onClick={onClose}>✕</button>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
+            <Icon name="close" size={15} />
+          </button>
         </div>
         <p className="muted" style={{ fontSize: "12.5px", margin: "8px 0 14px" }}>
           {isGroupOnly

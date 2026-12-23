@@ -111,3 +111,76 @@ async def get_recipe_arbitrage_scanner(
             "ingredients": ings,
         })
     return {"items": items, "count": len(items), "execution_mode": mode}
+
+@router.get("/decant")
+async def get_decant_scanner(
+    repo: RepoDep,
+    execution_mode: Annotated[str, Query()] = "patient",
+    target_type: Annotated[str, Query()] = "all",
+    min_volume: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=200)] = 60,
+    sort_by: Annotated[str, Query()] = "deal_score",
+) -> dict[str, Any]:
+    mode = "instant" if execution_mode == "instant" else "patient"
+    t_type = target_type if target_type in ("all", "vial4", "flask6") else "all"
+    rows = await repo.scan_decanting(
+        execution_mode=mode,
+        target_type=t_type,
+        min_volume=min_volume,
+        limit=limit,
+        sort_by=sort_by,
+    )
+    items = []
+    for r in rows:
+        t_name = r.get("target_name") or f"Item {r['target_item_id']}"
+        items.append({
+            **r,
+            "source_icon_url": icon_url(r.get("source_icon"), r["source_item_id"]),
+            "target_icon_url": icon_url(r.get("target_icon"), r["target_item_id"]),
+            "wiki_url": _wiki_url(t_name),
+        })
+    return {"items": items, "count": len(items), "execution_mode": mode, "target_type": t_type}
+
+@router.get("/shops")
+async def get_shop_runs_scanner(
+    repo: RepoDep,
+    execution_mode: Annotated[str, Query()] = "instant",
+    category: Annotated[str | None, Query()] = None,
+) -> dict[str, Any]:
+    res = await repo.scan_shop_runs(execution_mode=execution_mode, category=category)
+    items = []
+    for r in res["items"]:
+        name = r.get("name") or f"Item {r['item_id']}"
+        items.append({
+            **r,
+            "icon_url": icon_url(r.get("icon"), r["item_id"]),
+            "wiki_url": _wiki_url(name),
+        })
+    return {**res, "items": items, "count": len(items)}
+
+@router.get("/machines")
+async def get_invention_machines_scanner(
+    repo: RepoDep,
+    machine: Annotated[str, Query()] = "plank",
+    execution_mode: Annotated[str, Query()] = "patient",
+    min_volume: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=200)] = 60,
+    sort_by: Annotated[str, Query()] = "deal_score",
+) -> dict[str, Any]:
+    res = await repo.scan_invention_machines(
+        machine=machine,
+        execution_mode=execution_mode,
+        min_volume=min_volume,
+        limit=limit,
+        sort_by=sort_by,
+    )
+    items = []
+    for r in res["items"]:
+        name = r.get("name") or f"Item {r['item_id']}"
+        items.append({
+            **r,
+            "icon_url": icon_url(r.get("icon"), r["item_id"]),
+            "input_icon_url": icon_url(r.get("input_icon"), r["input_item_id"]),
+            "wiki_url": _wiki_url(name),
+        })
+    return {**res, "items": items, "count": len(items)}

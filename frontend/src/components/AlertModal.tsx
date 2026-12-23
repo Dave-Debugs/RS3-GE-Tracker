@@ -2,9 +2,10 @@ import { useState, useEffect } from "react";
 import { formatGP, formatGPExact, parseGPInput } from "../lib/format";
 import { useCreateAlert } from "../hooks";
 import { useToast } from "../context/ToastContext";
+import Icon from "./Icons";
 import type { AlertMetric } from "../types";
 
-interface ItemAlertTarget {
+export interface ItemAlertTarget {
   item_id: number;
   name: string;
   icon_url?: string | null;
@@ -97,11 +98,13 @@ export default function AlertModal({ target, onClose }: Props) {
               <span className="item-icon placeholder" />
             )}
             <div>
-              <h2 style={{ margin: 0 }}>Set Smart Price Alert</h2>
+              <h2 style={{ margin: 0 }}>New Price Alert</h2>
               <span className="muted" style={{ fontSize: "12px" }}>{target.name} (ID: {target.item_id})</span>
             </div>
           </div>
-          <button className="icon-btn" onClick={onClose}>✕</button>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
+            <Icon name="close" size={15} />
+          </button>
         </div>
 
         <div className="alert-market-ref" style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "8px", background: "var(--bg-soft)", padding: "10px", borderRadius: "8px", margin: "12px 0 16px", textAlign: "center" }}>

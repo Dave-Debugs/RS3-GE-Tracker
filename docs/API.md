@@ -102,5 +102,5 @@ Historical price series for a single item. Valid `lookback` values: `6h`, `24h`,
 ## Rate Limits & Usage Requirements
 
 - The Wiki API blocks generic User-Agents (such as `python-requests/*`) with HTTP 400.
-- Always configure a descriptive `User-Agent` header. By default, the app sends `RS3-GE-Tracker/1.3 (personal price tracker; +contact configured in settings)`.
+- Always configure a descriptive `User-Agent` header. By default, the app sends `RS3-GE-Tracker/2.1 (personal price tracker; +contact configured in settings)`.
 - Requests are throttled to at least 1 second between calls, and bulk endpoints (`/latest`, `/5m`, `/1h`) are used instead of per-item polling loops.

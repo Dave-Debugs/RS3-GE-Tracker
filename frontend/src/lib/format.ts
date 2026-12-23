@@ -15,9 +15,6 @@ function trimZeros(s: string): string {
   return s.replace(/\.0+$|(\.\d*?)0+$/, "$1");
 }
 
-/**
- * Parses RS3 shorthand GP or quantity strings like "250k", "12.5m", "1.2b", "5,000" into an integer.
- */
 export function parseGPInput(raw: string | number | null | undefined): number | null {
   if (raw == null) return null;
   if (typeof raw === "number") return Number.isFinite(raw) ? Math.round(raw) : null;

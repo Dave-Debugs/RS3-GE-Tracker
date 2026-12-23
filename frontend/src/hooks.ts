@@ -1,23 +1,12 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
-import type {
-  ChartRange,
-  PortfolioStats,
-  FlipHistoryResponse,
-  GeSlot,
-  Recipe,
-  Alert,
-  AlertMetric,
-  FlipScannerItem,
-  AlchScannerItem,
-  ArbitrageRecipeItem,
-} from "./types";
+import type { AlertMetric, ChartRange, MachineKey } from "./types";
 
 export function useStatus() {
   return useQuery({
     queryKey: ["status"],
     queryFn: api.status,
-    refetchInterval: (query) => (query.state.data?.api_online ? 15000 : 3000),
+    refetchInterval: (query) => (query.state.data?.api_online ? 30000 : 5000),
   });
 }
 
@@ -25,17 +14,15 @@ export function useSettings() {
   return useQuery({
     queryKey: ["settings"],
     queryFn: api.settings,
+    staleTime: 60000,
   });
 }
 
 export function useTracked() {
   return useQuery({
     queryKey: ["tracked"],
-    queryFn: async () => {
-      const res = await api.tracked();
-      return res.tracked;
-    },
-    refetchInterval: 30000,
+    queryFn: async () => (await api.tracked()).tracked,
+    refetchInterval: 60000,
   });
 }
 
@@ -49,7 +36,7 @@ export function usePrices(chartIds: number[], range: ChartRange, maKeys: string[
       return Promise.all(chartIds.map((id) => api.prices(id, range, ma)));
     },
     enabled: chartIds.length > 0,
-    refetchInterval: 60000,
+    refetchInterval: 120000,
   });
 }
 
@@ -58,7 +45,7 @@ export function useStats(itemId: number | null) {
     queryKey: ["stats", itemId],
     queryFn: () => (itemId ? api.stats(itemId) : null),
     enabled: !!itemId,
-    refetchInterval: 60000,
+    refetchInterval: 120000,
   });
 }
 
@@ -67,15 +54,15 @@ export function useTrend(itemId: number | null) {
     queryKey: ["trend", itemId],
     queryFn: () => (itemId ? api.trend(itemId) : null),
     enabled: !!itemId,
-    refetchInterval: 60000,
+    refetchInterval: 120000,
   });
 }
 
-export function useMovers(period: string) {
+export function useMovers(period: string, limit = 15) {
   return useQuery({
-    queryKey: ["movers", period],
-    queryFn: () => api.movers(period),
-    refetchInterval: 60000,
+    queryKey: ["movers", period, limit],
+    queryFn: () => api.movers(period, limit),
+    refetchInterval: 120000,
   });
 }
 
@@ -84,14 +71,7 @@ export function useCollectNow() {
   return useMutation({
     mutationFn: api.collectNow,
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["tracked"] });
       qc.invalidateQueries({ queryKey: ["status"] });
-      qc.invalidateQueries({ queryKey: ["scanner"] });
-      setTimeout(() => {
-        qc.invalidateQueries({ queryKey: ["tracked"] });
-        qc.invalidateQueries({ queryKey: ["status"] });
-        qc.invalidateQueries({ queryKey: ["scanner"] });
-      }, 2000);
     },
   });
 }
@@ -124,50 +104,38 @@ export function useSetGroup() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ id, group }: { id: number; group: string }) => api.setGroup(id, group),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["tracked"] });
-    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["tracked"] }),
   });
 }
 
 export function useDeleteGroup() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (group: string) => {
-      const res = await fetch(`/api/tracked/groups/${encodeURIComponent(group)}`, {
-        method: "DELETE",
-      });
-      if (!res.ok) throw new Error("Failed to delete group");
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["tracked"] });
-    },
+    mutationFn: api.deleteGroup,
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["tracked"] }),
   });
 }
 
-export function usePortfolio() {
+export function usePortfolio(account?: string) {
   return useQuery({
-    queryKey: ["portfolio"],
-    queryFn: async () => {
-      const res = await fetch("/api/portfolio");
-      if (!res.ok) throw new Error("Failed to fetch portfolio");
-      return res.json() as Promise<PortfolioStats>;
-    },
-    refetchInterval: 60000,
+    queryKey: ["portfolio", account || "__ALL__"],
+    queryFn: () => api.portfolio(account),
+    refetchInterval: 120000,
+  });
+}
+
+export function usePortfolioAnalytics(account?: string) {
+  return useQuery({
+    queryKey: ["portfolio", "analytics", account || "__ALL__"],
+    queryFn: () => api.portfolioAnalytics(account),
+    refetchInterval: 120000,
   });
 }
 
 export function useAddPortfolioItem() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (data: { item_id: number; quantity: number; buy_price_per_item: number }) => {
-      const res = await fetch("/api/portfolio", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
-      });
-      if (!res.ok) throw new Error("Failed to add portfolio item");
-    },
+    mutationFn: api.addPortfolioItem,
     onSuccess: () => qc.invalidateQueries({ queryKey: ["portfolio"] }),
   });
 }
@@ -175,24 +143,7 @@ export function useAddPortfolioItem() {
 export function useClosePortfolioItem() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (data: {
-      port_id: number;
-      sell_price_per_item: number;
-      quantity_sold?: number;
-      notes?: string;
-    }) => {
-      const res = await fetch(`/api/portfolio/${data.port_id}/close`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sell_price_per_item: data.sell_price_per_item,
-          quantity_sold: data.quantity_sold,
-          notes: data.notes,
-        }),
-      });
-      if (!res.ok) throw new Error("Failed to close portfolio position");
-      return res.json();
-    },
+    mutationFn: api.closePortfolioItem,
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["portfolio"] });
       qc.invalidateQueries({ queryKey: ["flip_history"] });
@@ -203,44 +154,23 @@ export function useClosePortfolioItem() {
 export function useDeletePortfolioItem() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (id: number) => {
-      const res = await fetch(`/api/portfolio/${id}`, { method: "DELETE" });
-      if (!res.ok) throw new Error("Failed to delete portfolio item");
-    },
+    mutationFn: api.deletePortfolioItem,
     onSuccess: () => qc.invalidateQueries({ queryKey: ["portfolio"] }),
   });
 }
 
-export function useFlipHistory() {
+export function useFlipHistory(account?: string) {
   return useQuery({
-    queryKey: ["flip_history"],
-    queryFn: async () => {
-      const res = await fetch("/api/portfolio/history");
-      if (!res.ok) throw new Error("Failed to fetch flip history");
-      return res.json() as Promise<FlipHistoryResponse>;
-    },
-    refetchInterval: 60000,
+    queryKey: ["flip_history", account || "__ALL__"],
+    queryFn: () => api.flipHistory(account),
+    refetchInterval: 120000,
   });
 }
 
 export function useAddFlipHistory() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (data: {
-      item_id: number;
-      quantity: number;
-      buy_price: number;
-      sell_price: number;
-      notes?: string;
-    }) => {
-      const res = await fetch("/api/portfolio/history", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
-      });
-      if (!res.ok) throw new Error("Failed to log flip");
-      return res.json();
-    },
+    mutationFn: api.addFlipHistory,
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["flip_history"] });
       qc.invalidateQueries({ queryKey: ["portfolio"] });
@@ -251,10 +181,7 @@ export function useAddFlipHistory() {
 export function useDeleteFlipHistory() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (id: number) => {
-      const res = await fetch(`/api/portfolio/history/${id}`, { method: "DELETE" });
-      if (!res.ok) throw new Error("Failed to delete flip record");
-    },
+    mutationFn: api.deleteFlipHistory,
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["flip_history"] });
       qc.invalidateQueries({ queryKey: ["portfolio"] });
@@ -262,23 +189,45 @@ export function useDeleteFlipHistory() {
   });
 }
 
-export function useGeSlots() {
+export function useGeAccounts() {
   return useQuery({
-    queryKey: ["ge_slots"],
-    queryFn: async () => {
-      const res = await fetch("/api/ge-slots");
-      if (!res.ok) throw new Error("Failed to fetch GE slots");
-      const data = await res.json();
-      return data.slots as GeSlot[];
+    queryKey: ["ge_accounts"],
+    queryFn: async () => (await api.geAccounts()).accounts,
+    staleTime: 60000,
+  });
+}
+
+export function useAddGeAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: api.addGeAccount,
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["ge_accounts"] }),
+  });
+}
+
+export function useDeleteGeAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: api.deleteGeAccount,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["ge_accounts"] });
+      qc.invalidateQueries({ queryKey: ["ge_slots"] });
     },
-    refetchInterval: 15000,
+  });
+}
+
+export function useGeSlots(account = "Main") {
+  return useQuery({
+    queryKey: ["ge_slots", account],
+    queryFn: async () => (await api.geSlots(account)).slots,
+    refetchInterval: 30000,
   });
 }
 
 export function useUpsertGeSlot() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (data: {
+    mutationFn: (data: {
       slot_index: number;
       item_id: number;
       offer_type: "buy" | "sell";
@@ -288,37 +237,30 @@ export function useUpsertGeSlot() {
       buy_cost_ref?: number | null;
       reset_timer?: boolean;
       notes?: string | null;
+      account_name?: string;
     }) => {
-      const { slot_index, ...body } = data;
-      const res = await fetch(`/api/ge-slots/${slot_index}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) throw new Error("Failed to update GE slot");
-      return res.json();
+      const { slot_index, account_name, ...body } = data;
+      return api.upsertGeSlot(slot_index, { ...body, account_name }, account_name || "Main");
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["ge_slots"] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["ge_slots"] });
+      qc.invalidateQueries({ queryKey: ["ge_accounts"] });
+    },
   });
 }
 
 export function useCompleteGeSlot() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (data: {
+    mutationFn: (data: {
       slot_index: number;
       sell_price?: number;
       quantity?: number;
       action?: "portfolio" | "flip" | "auto";
+      account_name?: string;
     }) => {
-      const { slot_index, ...body } = data;
-      const res = await fetch(`/api/ge-slots/${slot_index}/complete`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) throw new Error("Failed to complete GE slot");
-      return res.json();
+      const { slot_index, account_name, ...body } = data;
+      return api.completeGeSlot(slot_index, body, account_name || "Main");
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["ge_slots"] });
@@ -331,9 +273,9 @@ export function useCompleteGeSlot() {
 export function useClearGeSlot() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (slot_index: number) => {
-      const res = await fetch(`/api/ge-slots/${slot_index}`, { method: "DELETE" });
-      if (!res.ok) throw new Error("Failed to clear GE slot");
+    mutationFn: (data: number | { slot_index: number; account_name?: string }) => {
+      if (typeof data === "number") return api.clearGeSlot(data, "Main");
+      return api.clearGeSlot(data.slot_index, data.account_name || "Main");
     },
     onSuccess: () => qc.invalidateQueries({ queryKey: ["ge_slots"] }),
   });
@@ -342,27 +284,15 @@ export function useClearGeSlot() {
 export function useRecipes() {
   return useQuery({
     queryKey: ["recipes"],
-    queryFn: async () => {
-      const res = await fetch("/api/recipes");
-      if (!res.ok) throw new Error("Failed to fetch recipes");
-      const data = await res.json();
-      return data.recipes as Recipe[];
-    },
-    refetchInterval: 60000,
+    queryFn: async () => (await api.recipes()).recipes,
+    refetchInterval: 120000,
   });
 }
 
 export function useCreateRecipe() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (data: any) => {
-      const res = await fetch("/api/recipes", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
-      });
-      if (!res.ok) throw new Error("Failed to create recipe");
-    },
+    mutationFn: api.createRecipe,
     onSuccess: () => qc.invalidateQueries({ queryKey: ["recipes"] }),
   });
 }
@@ -370,10 +300,7 @@ export function useCreateRecipe() {
 export function useDeleteRecipe() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (id: number) => {
-      const res = await fetch(`/api/recipes/${id}`, { method: "DELETE" });
-      if (!res.ok) throw new Error("Failed to delete recipe");
-    },
+    mutationFn: api.deleteRecipe,
     onSuccess: () => qc.invalidateQueries({ queryKey: ["recipes"] }),
   });
 }
@@ -381,33 +308,45 @@ export function useDeleteRecipe() {
 export function useAlerts() {
   return useQuery({
     queryKey: ["alerts"],
-    queryFn: async () => {
-      const res = await fetch("/api/alerts");
-      if (!res.ok) throw new Error("Failed to fetch alerts");
-      const data = await res.json();
-      return data.alerts as Alert[];
-    },
-    refetchInterval: 30000,
+    queryFn: async () => (await api.alerts()).alerts,
+    refetchInterval: 60000,
+  });
+}
+
+export function useAlertEvents() {
+  return useQuery({
+    queryKey: ["alert_events"],
+    queryFn: api.alertEvents,
+    refetchInterval: 60000,
+  });
+}
+
+export function useMarkAlertEventsRead() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: api.markAlertEventsRead,
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["alert_events"] }),
+  });
+}
+
+export function useClearAlertEvents() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: api.clearAlertEvents,
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["alert_events"] }),
   });
 }
 
 export function useCreateAlert() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (data: {
+    mutationFn: (data: {
       item_id: number;
       condition: string;
       threshold_price: number;
       metric?: AlertMetric;
       cooldown_minutes?: number;
-    }) => {
-      const res = await fetch("/api/alerts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
-      });
-      if (!res.ok) throw new Error("Failed to create alert");
-    },
+    }) => api.createAlert(data),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["alerts"] }),
   });
 }
@@ -415,14 +354,8 @@ export function useCreateAlert() {
 export function useUpdateAlert() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ id, active }: { id: number; active: boolean }) => {
-      const res = await fetch(`/api/alerts/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ active }),
-      });
-      if (!res.ok) throw new Error("Failed to update alert");
-    },
+    mutationFn: ({ id, active }: { id: number; active: boolean }) =>
+      api.updateAlert(id, active),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["alerts"] }),
   });
 }
@@ -430,10 +363,7 @@ export function useUpdateAlert() {
 export function useDeleteAlert() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (id: number) => {
-      const res = await fetch(`/api/alerts/${id}`, { method: "DELETE" });
-      if (!res.ok) throw new Error("Failed to delete alert");
-    },
+    mutationFn: api.deleteAlert,
     onSuccess: () => qc.invalidateQueries({ queryKey: ["alerts"] }),
   });
 }
@@ -448,21 +378,9 @@ export function useFlipScanner(params: {
 }) {
   return useQuery({
     queryKey: ["scanner", "flips", params],
-    queryFn: async () => {
-      const qs = new URLSearchParams();
-      qs.set("min_price", String(params.minPrice));
-      if (params.maxPrice) qs.set("max_price", String(params.maxPrice));
-      if (params.minVolume) qs.set("min_volume", String(params.minVolume));
-      if (params.members !== null) qs.set("members", String(params.members));
-      qs.set("sort_by", params.sortBy);
-      qs.set("limit", "60");
-      const res = await fetch(`/api/scanner/flips?${qs.toString()}`);
-      if (!res.ok) throw new Error("Failed to scan flips");
-      const data = await res.json();
-      return data.items as FlipScannerItem[];
-    },
+    queryFn: async () => (await api.scanFlips(params)).items,
     enabled: params.enabled ?? true,
-    refetchInterval: 60000,
+    refetchInterval: 120000,
   });
 }
 
@@ -475,26 +393,9 @@ export function useAlchScanner(params: {
 }) {
   return useQuery({
     queryKey: ["scanner", "alch", params],
-    queryFn: async () => {
-      const qs = new URLSearchParams();
-      if (params.minVolume) qs.set("min_volume", String(params.minVolume));
-      if (params.members !== null) qs.set("members", String(params.members));
-      qs.set("sort_by", params.sortBy);
-      qs.set("mode", params.mode);
-      qs.set("limit", "60");
-      const res = await fetch(`/api/scanner/alch?${qs.toString()}`);
-      if (!res.ok) throw new Error("Failed to scan alchemy");
-      return (await res.json()) as {
-        mode: string;
-        nature_rune_price: number;
-        fire_rune_price: number;
-        divine_charge_price: number;
-        cast_cost: number;
-        items: AlchScannerItem[];
-      };
-    },
+    queryFn: () => api.scanAlch(params),
     enabled: params.enabled ?? true,
-    refetchInterval: 60000,
+    refetchInterval: 120000,
   });
 }
 
@@ -506,18 +407,51 @@ export function useRecipeScanner(params: {
 }) {
   return useQuery({
     queryKey: ["scanner", "recipes", params],
-    queryFn: async () => {
-      const qs = new URLSearchParams();
-      qs.set("execution_mode", params.executionMode);
-      if (params.minVolume) qs.set("min_volume", String(params.minVolume));
-      qs.set("sort_by", params.sortBy);
-      qs.set("limit", "60");
-      const res = await fetch(`/api/scanner/recipes?${qs.toString()}`);
-      if (!res.ok) throw new Error("Failed to scan crafting arbitrage");
-      const data = await res.json();
-      return data.items as ArbitrageRecipeItem[];
-    },
+    queryFn: async () => (await api.scanRecipes(params)).items,
     enabled: params.enabled ?? true,
-    refetchInterval: 60000,
+    refetchInterval: 120000,
+  });
+}
+
+export function useDecantScanner(params: {
+  executionMode: "patient" | "instant";
+  targetType: "all" | "vial4" | "flask6";
+  minVolume: number;
+  sortBy: string;
+  enabled?: boolean;
+}) {
+  return useQuery({
+    queryKey: ["scanner", "decant", params],
+    queryFn: async () => (await api.scanDecant(params)).items,
+    enabled: params.enabled ?? true,
+    refetchInterval: 120000,
+  });
+}
+
+export function useShopRunsScanner(params: {
+  executionMode: "instant" | "patient";
+  category?: string;
+  enabled?: boolean;
+}) {
+  return useQuery({
+    queryKey: ["scanner", "shops", params],
+    queryFn: () => api.scanShops(params),
+    enabled: params.enabled ?? true,
+    refetchInterval: 120000,
+  });
+}
+
+export function useMachineScanner(params: {
+  machine: MachineKey;
+  executionMode: "patient" | "instant";
+  minVolume: number;
+  sortBy: string;
+  enabled?: boolean;
+}) {
+  return useQuery({
+    queryKey: ["scanner", "machines", params],
+    queryFn: () => api.scanMachines(params),
+    enabled: params.enabled ?? true,
+    refetchInterval: 120000,
   });
 }

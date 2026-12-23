@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
 import {
@@ -15,29 +15,47 @@ import {
   useDeleteGroup,
   useCollectNow,
   useAlerts,
+  useAlertEvents,
   usePortfolio,
   useGeSlots,
+  useUpsertGeSlot,
 } from "./hooks";
-import { formatGP, formatPct } from "./lib/format";
+import { useEventStream } from "./lib/useEventStream";
+import { useActiveGeAccount } from "./lib/account";
+import { readStorage, writeStorage } from "./lib/storage";
+import { formatDurationSeconds, formatGP, formatPct } from "./lib/format";
 import Header from "./components/Header";
-import SearchBar from "./components/SearchBar";
-
-const PriceChart = lazy(() => import("./components/PriceChart"));
+import CommandPalette from "./components/CommandPalette";
 import SettingsPanel from "./components/SettingsPanel";
 import AlertsManagerModal from "./components/AlertsManagerModal";
+import AlertModal from "./components/AlertModal";
+import type { ItemAlertTarget } from "./components/AlertModal";
 import GroupModal from "./components/GroupModal";
 import StatsPanel from "./components/StatsPanel";
 import TopMovers from "./components/TopMovers";
 import TrackedList from "./components/TrackedList";
-import PortfolioView from "./components/PortfolioView";
-import RecipesView from "./components/RecipesView";
-import ScannerView from "./components/ScannerView";
 import ToastContainer from "./components/ToastContainer";
+import Icon from "./components/Icons";
 import { ToastProvider, useToast } from "./context/ToastContext";
-import type { ChartMode, ChartRange } from "./types";
+import type {
+  ChartMode,
+  ChartRange,
+  ChartStyle,
+  SearchResult,
+  SubChartMode,
+  TrackedItem,
+  WorkspaceTab,
+} from "./types";
+
+const PriceChart = lazy(() => import("./components/PriceChart"));
+const ScannerView = lazy(() => import("./components/ScannerView"));
+const MarketRadarView = lazy(() => import("./components/MarketRadarView"));
+const PortfolioView = lazy(() => import("./components/PortfolioView"));
+const RecipesView = lazy(() => import("./components/RecipesView"));
 
 const RANGES: ChartRange[] = ["1h", "6h", "24h", "7d", "14d", "30d", "90d", "6m", "1y"];
 const MA_OPTIONS = ["1h", "6h", "24h", "7d"];
+const TAB_ORDER: WorkspaceTab[] = ["dashboard", "scanner", "radar", "portfolio", "recipes"];
 
 function AppInner() {
   const qc = useQueryClient();
@@ -45,36 +63,96 @@ function AppInner() {
   const { data: settings } = useSettings();
   const { data: trackedData = [] } = useTracked();
   const { data: alertsData = [] } = useAlerts();
+  const { data: alertEventsData } = useAlertEvents();
+  const [activeAccount] = useActiveGeAccount();
   const { data: portfolioData } = usePortfolio();
-  const { data: geSlotsData = [] } = useGeSlots();
+  const { data: geSlotsData = [] } = useGeSlots(activeAccount);
+  const upsertSlot = useUpsertGeSlot();
   const { toast } = useToast();
 
-  const [selectedCategory, setSelectedCategory] = useState<string>("__ALL__");
-  const [customCategories, setCustomCategories] = useState<string[]>([]);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(() =>
+    readStorage<WorkspaceTab>("activeTab", "dashboard")
+  );
+  const [selectedCategory, setSelectedCategory] = useState<string>(() =>
+    readStorage<string>("selectedCategory", "__ALL__")
+  );
+  const [customCategories, setCustomCategories] = useState<string[]>(() =>
+    readStorage<string[]>("customCategories", [])
+  );
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [focusedId, setFocusedId] = useState<number | null>(null);
   const [viewedUntracked, setViewedUntracked] = useState<{ item_id: number; name: string } | null>(null);
 
   const [range, setRange] = useState<ChartRange>("24h");
   const [mode, setMode] = useState<ChartMode>("price");
-  const [maKeys, setMaKeys] = useState<string[]>([]);
-  const [showVolume, setShowVolume] = useState(false);
-  const [showHighLow, setShowHighLow] = useState(false);
-  const [showBollinger, setShowBollinger] = useState(false);
+  const [chartStyle, setChartStyle] = useState<ChartStyle>(() =>
+    readStorage<ChartStyle>("chartStyle", "line")
+  );
+  const [subMode, setSubMode] = useState<SubChartMode>(() =>
+    readStorage<SubChartMode>("chartSubMode", "volume")
+  );
+  const [maKeys, setMaKeys] = useState<string[]>(() =>
+    readStorage<string[]>("maKeys", [])
+  );
+  const [showHighLow, setShowHighLow] = useState<boolean>(() =>
+    readStorage<boolean>("showHighLow", false)
+  );
+  const [showBollinger, setShowBollinger] = useState<boolean>(() =>
+    readStorage<boolean>("showBollinger", false)
+  );
+
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [alertsOpen, setAlertsOpen] = useState(false);
+  const [quickAlertTarget, setQuickAlertTarget] = useState<ItemAlertTarget | null>(null);
   const [createCategoryOpen, setCreateCategoryOpen] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Math.floor(Date.now() / 1000));
 
-  const [activeTab, setActiveTab] = useState<"dashboard" | "scanner" | "portfolio" | "recipes">("dashboard");
+  useEffect(() => writeStorage("activeTab", activeTab), [activeTab]);
+  useEffect(() => writeStorage("selectedCategory", selectedCategory), [selectedCategory]);
+  useEffect(() => writeStorage("customCategories", customCategories), [customCategories]);
+  useEffect(() => writeStorage("chartStyle", chartStyle), [chartStyle]);
+  useEffect(() => writeStorage("chartSubMode", subMode), [subMode]);
+  useEffect(() => writeStorage("maKeys", maKeys), [maKeys]);
+  useEffect(() => writeStorage("showHighLow", showHighLow), [showHighLow]);
+  useEffect(() => writeStorage("showBollinger", showBollinger), [showBollinger]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowTick(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  const handleAlertStream = useCallback(
+    (title: string, message: string, kind: "alert" | "slot") => {
+      toast[kind === "slot" ? "success" : "info"](`${title}: ${message}`);
+    },
+    [toast]
+  );
+
+  const streamStatus = useEventStream({
+    soundEnabled: settings?.sound_alerts === "true",
+    onAlertEvent: handleAlertStream,
+  });
+
+  const themeName = settings?.theme ?? readStorage<string>("theme", "dark");
+  useEffect(() => {
+    document.documentElement.dataset.theme = themeName;
+    writeStorage("theme", themeName);
+  }, [themeName]);
+
+  useEffect(() => {
+    if (settings && RANGES.includes(settings.default_chart_range as ChartRange)) {
+      setRange(settings.default_chart_range as ChartRange);
+    }
+  }, [settings?.default_chart_range]);
 
   const allCategories = useMemo(() => {
     const fromData = Array.from(new Set(trackedData.map((t) => t.group_name || "Default")));
-    const merged = Array.from(new Set(["Default", ...fromData, ...customCategories])).sort((a, b) => {
+    return Array.from(new Set(["Default", ...fromData, ...customCategories])).sort((a, b) => {
       if (a === "Default") return -1;
       if (b === "Default") return 1;
       return a.localeCompare(b);
     });
-    return merged;
   }, [trackedData, customCategories]);
 
   const activeCategoryItems = useMemo(() => {
@@ -84,9 +162,7 @@ function AppInner() {
 
   useEffect(() => {
     if (!activeCategoryItems.length) {
-      if (viewedUntracked) {
-        setFocusedId(viewedUntracked.item_id);
-      }
+      if (viewedUntracked) setFocusedId(viewedUntracked.item_id);
       return;
     }
     setSelectedIds((prev) => {
@@ -94,12 +170,11 @@ function AppInner() {
       const kept = new Set([...prev].filter((id) => ids.has(id)));
       if (kept.size > 0) return kept;
       const initial = new Set<number>();
-      for (const item of activeCategoryItems.slice(0, 4)) {
+      for (const item of activeCategoryItems.slice(0, 1)) {
         initial.add(item.item_id);
       }
       return initial;
     });
-
     setFocusedId((f) => {
       if (viewedUntracked && viewedUntracked.item_id === f) return f;
       if (f && activeCategoryItems.some((t) => t.item_id === f)) return f;
@@ -109,38 +184,37 @@ function AppInner() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        e.key === "/" &&
-        !["INPUT", "TEXTAREA", "SELECT"].includes((e.target as HTMLElement)?.tagName)
-      ) {
+      const tag = (e.target as HTMLElement)?.tagName;
+      const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(tag);
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        const searchInput = document.getElementById("global-search-input") as HTMLInputElement;
-        if (searchInput) {
-          searchInput.focus();
-          searchInput.select();
+        setPaletteOpen((v) => !v);
+        return;
+      }
+      if (e.key === "/" && !typing) {
+        e.preventDefault();
+        setPaletteOpen(true);
+        return;
+      }
+      if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const idx = parseInt(e.key, 10);
+        if (idx >= 1 && idx <= TAB_ORDER.length) {
+          setActiveTab(TAB_ORDER[idx - 1]);
+          return;
         }
       }
       if (e.key === "Escape") {
+        setPaletteOpen(false);
         setSettingsOpen(false);
         setAlertsOpen(false);
+        setQuickAlertTarget(null);
         setCreateCategoryOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
-
-  useEffect(() => {
-    if (settings && RANGES.includes(settings.default_chart_range as ChartRange)) {
-      setRange(settings.default_chart_range as ChartRange);
-    }
-  }, [settings?.default_chart_range]);
-
-  const themeName = settings?.theme ?? "dark";
-  const dark = themeName !== "light";
-  useEffect(() => {
-    document.documentElement.dataset.theme = themeName;
-  }, [themeName]);
 
   const chartIds = useMemo(() => {
     if (viewedUntracked && focusedId === viewedUntracked.item_id) {
@@ -160,27 +234,29 @@ function AppInner() {
   const deleteGroupMutation = useDeleteGroup();
   const collectMutation = useCollectNow();
 
-  const handleTrack = async (item: { item_id: number; name?: string }) => {
+  const trackedIdSet = useMemo(
+    () => new Set(trackedData.map((t) => t.item_id)),
+    [trackedData]
+  );
+
+  const handleTrack = (item: { item_id: number; name?: string }) => {
     trackMutation.mutate(item.item_id, {
       onSuccess: () => {
         const targetGroup = selectedCategory !== "__ALL__" ? selectedCategory : "Default";
         if (targetGroup !== "Default") {
           setGroupMutation.mutate({ id: item.item_id, group: targetGroup });
         }
-        setSelectedIds((s) => new Set(s).add(item.item_id));
+        setSelectedIds(new Set([item.item_id]));
         setFocusedId(item.item_id);
         if (viewedUntracked?.item_id === item.item_id) setViewedUntracked(null);
-        toast.success(`Tracking ${item.name || `Item ${item.item_id}`} in "${targetGroup}"`);
+        toast.success(`Tracking ${item.name || `Item ${item.item_id}`}`);
       },
-      onError: (err) => {
-        toast.error(`Could not track item: ${err.message}`);
-      },
+      onError: (err) => toast.error(`Could not track item: ${err.message}`),
     });
   };
 
-  const handleRemove = async (id: number) => {
+  const handleRemove = (id: number) => {
     const item = trackedData.find((t) => t.item_id === id);
-    const itemName = item?.name || `Item ${id}`;
     untrackMutation.mutate(id, {
       onSuccess: () => {
         setSelectedIds((s) => {
@@ -192,30 +268,54 @@ function AppInner() {
           const remaining = activeCategoryItems.filter((t) => t.item_id !== id);
           setFocusedId(remaining[0]?.item_id ?? null);
         }
-        toast.info(`Removed ${itemName} from watchlist`);
+        toast.info(`Removed ${item?.name || `Item ${id}`}`);
       },
-      onError: (err) => {
-        toast.error(`Could not untrack item: ${err.message}`);
-      },
+      onError: (err) => toast.error(`Could not untrack: ${err.message}`),
     });
   };
 
-  const handleFavorite = async (id: number, fav: boolean) => {
-    favoriteMutation.mutate({ id, fav }, {
-      onSuccess: () => {
-        toast.success(fav ? "Added to favorites ★" : "Removed from favorites");
+  const handleSendToSlot = (itemId: number, name: string, price: number, limit?: number | null) => {
+    const emptySlot = geSlotsData.find((s) => s.empty);
+    const slotIndex = emptySlot ? emptySlot.slot_index : 1;
+    upsertSlot.mutate(
+      {
+        slot_index: slotIndex,
+        item_id: itemId,
+        offer_type: "buy",
+        target_price: Math.max(1, Math.round(price)),
+        quantity: limit && limit > 0 ? limit : 1,
+        reset_timer: true,
+        account_name: activeAccount,
       },
-    });
+      {
+        onSuccess: () => toast.success(`Assigned ${name} to [${activeAccount}] Slot #${slotIndex}`),
+        onError: (err) => toast.error(`Failed to assign slot: ${err.message}`),
+      }
+    );
   };
 
-  const handleSetGroup = async (id: number, group: string) => {
-    setGroupMutation.mutate({ id, group }, {
-      onSuccess: () => {
-        if (!customCategories.includes(group)) {
-          setCustomCategories((prev) => [...prev, group]);
-        }
-      },
-    });
+  const handleInspectItem = (itemId: number, name: string) => {
+    if (!trackedIdSet.has(itemId)) {
+      setViewedUntracked({ item_id: itemId, name });
+    } else {
+      setViewedUntracked(null);
+      setSelectedIds(new Set([itemId]));
+    }
+    setFocusedId(itemId);
+    setActiveTab("dashboard");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const handleSwitchTheme = async (theme: string) => {
+    document.documentElement.dataset.theme = theme;
+    writeStorage("theme", theme);
+    try {
+      await api.updateSettings({ theme });
+      qc.invalidateQueries({ queryKey: ["settings"] });
+      toast.success(`Theme switched to ${theme}`);
+    } catch (err: unknown) {
+      toast.error(`Failed to save theme: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const handleDeleteCategory = (categoryName: string) => {
@@ -223,519 +323,522 @@ function AppInner() {
     deleteGroupMutation.mutate(categoryName, {
       onSuccess: () => {
         setCustomCategories((prev) => prev.filter((c) => c !== categoryName));
-        if (selectedCategory === categoryName) {
-          setSelectedCategory("__ALL__");
-        }
-        toast.info(`Deleted item group "${categoryName}". Items moved to Default.`);
-      },
-      onError: (err) => {
-        toast.error(`Failed to delete item group: ${err.message}`);
+        if (selectedCategory === categoryName) setSelectedCategory("__ALL__");
+        toast.info(`Deleted group "${categoryName}". Items moved to Default.`);
       },
     });
   };
 
-  const handleCreateCategory = (_: number | null, categoryName: string) => {
-    const clean = categoryName.trim();
-    if (clean) {
-      if (!customCategories.includes(clean)) {
-        setCustomCategories((prev) => [...prev, clean]);
-      }
-      setSelectedCategory(clean);
-    }
-  };
-
-  const handleMoverSelect = (itemId: number, name: string) => {
-    const isAlreadyTracked = trackedData.some((t) => t.item_id === itemId);
-    if (!isAlreadyTracked) {
-      setViewedUntracked({ item_id: itemId, name });
-    } else {
-      setViewedUntracked(null);
-    }
-    setFocusedId(itemId);
-    toast.info(`Displaying ${name} on dashboard`);
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  };
-
-  const handleCollectNow = async () => {
-    collectMutation.mutate(undefined, {
-      onSuccess: () => {
-        toast.info("Triggered price collection cycle…");
-      },
-      onError: (err: any) => {
-        toast.error(`Collection failed: ${err.message}`);
-      },
-    });
-  };
-
+  const focusedTracked = trackedData.find((t) => t.item_id === focusedId) || null;
   const focusedName =
     (focusedId === viewedUntracked?.item_id ? viewedUntracked.name : null) ||
-    trackedData.find((t) => t.item_id === focusedId)?.name;
+    focusedTracked?.name ||
+    null;
 
   const single = chartIds.length === 1;
-
-  let banner = null;
-  if (statusError) banner = "Backend unreachable — is the server running?";
-  else if (status && !status.api_online) banner = "API temporarily unavailable — displaying cached data.";
-  else if (seriesError) banner = `Failed to load chart data: ${seriesError.message}`;
-
-  const activeAlertsCount = alertsData.filter((a) => a.active).length;
-  const activeGeSlotsCount = geSlotsData.filter((s) => !s.empty).length;
   const showTooltips = settings?.show_item_tooltips !== "false";
+  const activeAlertsCount = alertsData.filter((a) => a.active).length;
+  const unreadAlertsCount = alertEventsData?.unread_count ?? 0;
+  const activeGeSlotsCount = geSlotsData.filter((s) => !s.empty).length;
+  const portfolioActiveCount = (portfolioData?.items.length || 0) + activeGeSlotsCount;
 
   const kpiStats = useMemo(() => {
-    let bestFlip = activeCategoryItems[0] || null;
-    let bestGainer = activeCategoryItems[0] || null;
+    let bestFlip: TrackedItem | null = activeCategoryItems[0] || null;
     let total4hPotential = 0;
+    let profitableCount = 0;
 
     for (const item of activeCategoryItems) {
-      const lp = item.limit_profit_4h ?? (item.net_profit && item.buy_limit ? item.net_profit * item.buy_limit : 0);
+      const lp =
+        item.limit_profit_4h ??
+        (item.net_profit && item.buy_limit ? item.net_profit * item.buy_limit : 0);
+      if ((item.net_profit ?? 0) > 0) profitableCount += 1;
       if (lp > 0) total4hPotential += lp;
-      const curBestLp =
+      const curBest =
         bestFlip?.limit_profit_4h ??
         (bestFlip?.net_profit && bestFlip?.buy_limit ? bestFlip.net_profit * bestFlip.buy_limit : -Infinity);
-      if (lp > curBestLp) bestFlip = item;
+      if (lp > curBest) bestFlip = item;
+    }
 
-      if ((item.change_24h ?? -Infinity) > (bestGainer?.change_24h ?? -Infinity)) {
-        bestGainer = item;
+    let nextResetSec: number | null = null;
+    let slotsCapital = 0;
+    for (const s of geSlotsData) {
+      if (s.empty) continue;
+      slotsCapital += (s.target_price || 0) * (s.quantity || 0);
+      if (s.limit_reset_at) {
+        const rem = Math.max(0, s.limit_reset_at - nowTick);
+        if (nextResetSec === null || rem < nextResetSec) nextResetSec = rem;
       }
     }
-    return { bestFlip, bestGainer, total4hPotential };
-  }, [activeCategoryItems]);
+
+    return { bestFlip, total4hPotential, profitableCount, nextResetSec, slotsCapital };
+  }, [activeCategoryItems, geSlotsData, nowTick]);
 
   const netPortfolioVal = portfolioData?.net_liquidation_value ?? portfolioData?.current_value ?? 0;
   const netPortfolioPL = portfolioData?.net_unrealized_profit ?? portfolioData?.unrealized_profit ?? 0;
   const realizedPL = portfolioData?.realized_profit ?? 0;
-  const geSlotsCapital = useMemo(
-    () =>
-      geSlotsData.reduce(
-        (acc, s) => acc + (s.empty ? 0 : (s.target_price || 0) * (s.quantity || 0)),
-        0
-      ),
-    [geSlotsData]
+
+  let banner: string | null = null;
+  if (statusError) banner = "Backend unreachable. Ensure the FastAPI server is running on port 8000.";
+  else if (status && !status.api_online) banner = "Wiki API temporarily unavailable. Displaying cached local data.";
+  else if (seriesError) banner = `Failed to load chart data: ${seriesError.message}`;
+
+  const lazyFallback = (
+    <div className="card chart-loading-fallback" style={{ minHeight: "220px" }}>
+      Loading...
+    </div>
   );
 
   return (
-    <div className="app">
+    <div className="app-shell">
       <Header
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        trackedCount={trackedData.length}
+        portfolioActiveCount={portfolioActiveCount}
         status={status || null}
-        alertsCount={activeAlertsCount}
-        onOpenSettings={() => setSettingsOpen(true)}
+        streamStatus={streamStatus}
+        unreadAlertsCount={unreadAlertsCount}
+        activeAlertsCount={activeAlertsCount}
+        onOpenPalette={() => setPaletteOpen(true)}
         onOpenAlerts={() => setAlertsOpen(true)}
-        onCollectNow={handleCollectNow}
-      />
-      {banner && <div className="banner">{banner}</div>}
-
-      <SearchBar
-        trackedIds={new Set(trackedData.map((t) => t.item_id))}
-        onTrack={handleTrack}
-        onSelect={(item) => {
-          const isAlreadyTracked = trackedData.some((t) => t.item_id === item.item_id);
-          if (!isAlreadyTracked) {
-            setViewedUntracked({ item_id: item.item_id, name: item.name });
-          } else {
-            setViewedUntracked(null);
-          }
-          setFocusedId(item.item_id);
-          setActiveTab("dashboard");
-          toast.info(`Displaying ${item.name} on dashboard`);
-          window.scrollTo({ top: 0, behavior: "smooth" });
-        }}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onCollectNow={() =>
+          collectMutation.mutate(undefined, {
+            onSuccess: () => toast.info("Triggered price sync cycle"),
+            onError: (err) => toast.error(`Sync failed: ${err.message}`),
+          })
+        }
       />
 
-      <div className="kpi-strip">
-        <div
-          className="kpi-card clickable"
-          onClick={() => {
-            if (kpiStats.bestFlip) {
-              setActiveTab("dashboard");
-              setFocusedId(kpiStats.bestFlip.item_id);
-            } else {
-              setActiveTab("scanner");
-            }
-          }}
-          title="Click to inspect the highest 4-hour buy limit flip in your current view"
-        >
-          <span className="kpi-label">Best Watchlist Flip (4h)</span>
-          <div className="kpi-value up">
-            {kpiStats.bestFlip && (kpiStats.bestFlip.limit_profit_4h || kpiStats.bestFlip.net_profit)
-              ? `+${formatGP(kpiStats.bestFlip.limit_profit_4h || kpiStats.bestFlip.net_profit)} gp`
-              : "Scan Market →"}
-          </div>
-          <span className="kpi-sub">
-            {kpiStats.bestFlip
-              ? `${kpiStats.bestFlip.name} (${kpiStats.bestFlip.net_profit ? `+${formatGP(kpiStats.bestFlip.net_profit)}/ea` : "—"})`
-              : "Open Flips & Alchemy scanner"}
-          </span>
-        </div>
+      <main className="app-body">
+        {banner && <div className="banner">{banner}</div>}
 
-        <div
-          className="kpi-card clickable"
-          onClick={() => setActiveTab("scanner")}
-          title="Combined 4-hour limit profit across positive-margin items in this group"
-        >
-          <span className="kpi-label">Group 4h Profit Capacity</span>
-          <div className="kpi-value gold">
-            {kpiStats.total4hPotential > 0 ? `+${formatGP(kpiStats.total4hPotential)} gp` : "—"}
-          </div>
-          <span className="kpi-sub">
-            Across {activeCategoryItems.filter((i) => (i.net_profit ?? 0) > 0).length} profitable items (after 2% tax)
-          </span>
-        </div>
-
-        <div
-          className="kpi-card clickable"
-          onClick={() => {
-            if (kpiStats.bestGainer) {
-              setActiveTab("dashboard");
-              setFocusedId(kpiStats.bestGainer.item_id);
-            }
-          }}
-          title="Top 24-hour percentage mover in your active watchlist group"
-        >
-          <span className="kpi-label">24h Watchlist Leader</span>
+        <section className="telemetry-strip" aria-label="Key market metrics">
           <div
-            className={`kpi-value ${
-              (kpiStats.bestGainer?.change_24h ?? 0) >= 0 ? "up" : "down"
-            }`}
+            className="kpi-card clickable"
+            onClick={() =>
+              kpiStats.bestFlip
+                ? handleInspectItem(kpiStats.bestFlip.item_id, kpiStats.bestFlip.name)
+                : setActiveTab("scanner")
+            }
           >
-            {kpiStats.bestGainer?.change_24h != null
-              ? formatPct(kpiStats.bestGainer.change_24h)
-              : "—"}
-          </div>
-          <span className="kpi-sub">
-            {kpiStats.bestGainer ? kpiStats.bestGainer.name : "No tracked items"}
-          </span>
-        </div>
-
-        <div
-          className="kpi-card clickable"
-          onClick={() => setActiveTab("portfolio")}
-          title="Click to manage your 8 GE Slots, held items, and realized flip ledger"
-        >
-          <span className="kpi-label">Net Portfolio &amp; 8 GE Slots</span>
-          <div className="kpi-value">
-            {netPortfolioVal + geSlotsCapital > 0
-              ? `${formatGP(netPortfolioVal + geSlotsCapital)} gp`
-              : "0 gp"}
-          </div>
-          <span
-            className={`kpi-sub ${
-              netPortfolioPL + realizedPL > 0
-                ? "up"
-                : netPortfolioPL + realizedPL < 0
-                ? "down"
-                : ""
-            }`}
-          >
-            {portfolioData && (portfolioData.items.length > 0 || activeGeSlotsCount > 0 || realizedPL !== 0)
-              ? `Unrealized ${netPortfolioPL >= 0 ? "+" : ""}${formatGP(netPortfolioPL)} · Realized ${realizedPL >= 0 ? "+" : ""}${formatGP(realizedPL)} (${activeGeSlotsCount}/8 slots)`
-              : "Track 8 GE slots & investments →"}
-          </span>
-        </div>
-      </div>
-
-      <nav className="nav-tabs" aria-label="Main workspace navigation">
-        <button
-          type="button"
-          className={`nav-tab ${activeTab === "dashboard" ? "active" : ""}`}
-          onClick={() => setActiveTab("dashboard")}
-        >
-          <span className="nav-tab-label">Market Dashboard</span>
-          <span className="nav-tab-badge">{trackedData.length}</span>
-        </button>
-        <button
-          type="button"
-          className={`nav-tab ${activeTab === "scanner" ? "active" : ""}`}
-          onClick={() => setActiveTab("scanner")}
-        >
-          <span className="nav-tab-label">Flips, Alch &amp; Arbitrage</span>
-          <span className="nav-tab-pill">Scanner</span>
-        </button>
-        <button
-          type="button"
-          className={`nav-tab ${activeTab === "portfolio" ? "active" : ""}`}
-          onClick={() => setActiveTab("portfolio")}
-        >
-          <span className="nav-tab-label">Portfolio &amp; 8 GE Slots</span>
-          {((portfolioData && portfolioData.items.length > 0) || activeGeSlotsCount > 0) && (
-            <span className="nav-tab-badge">
-              {(portfolioData?.items.length || 0) + activeGeSlotsCount}
-            </span>
-          )}
-        </button>
-        <button
-          type="button"
-          className={`nav-tab ${activeTab === "recipes" ? "active" : ""}`}
-          onClick={() => setActiveTab("recipes")}
-        >
-          <span className="nav-tab-label">Recipes &amp; Crafting</span>
-        </button>
-      </nav>
-
-      {activeTab === "dashboard" && (
-        <>
-          <div className="category-bar">
-            <div className="category-tabs">
-              <button
-                className={`category-tab ${selectedCategory === "__ALL__" ? "active" : ""}`}
-                onClick={() => setSelectedCategory("__ALL__")}
-              >
-                All Items <span className="cat-count">{trackedData.length}</span>
-              </button>
-              {allCategories.map((cat) => {
-                const count = trackedData.filter((t) => (t.group_name || "Default") === cat).length;
-                return (
-                  <button
-                    key={cat}
-                    className={`category-tab ${selectedCategory === cat ? "active" : ""}`}
-                    onClick={() => setSelectedCategory(cat)}
-                  >
-                    {cat} <span className="cat-count">{count}</span>
-                    {cat !== "Default" && (
-                      <span
-                        className="cat-delete-btn"
-                        title={`Delete item group "${cat}" (moves items to Default)`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteCategory(cat);
-                        }}
-                      >
-                        ✕
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
+            <span className="kpi-label">Best Watchlist Flip (4h)</span>
+            <div className="kpi-value up">
+              {kpiStats.bestFlip && (kpiStats.bestFlip.limit_profit_4h || kpiStats.bestFlip.net_profit)
+                ? `+${formatGP(kpiStats.bestFlip.limit_profit_4h || kpiStats.bestFlip.net_profit)} gp`
+                : "Open Scanner"}
             </div>
-            <button
-              type="button"
-              className="btn btn-ghost category-add-btn"
-              onClick={() => setCreateCategoryOpen(true)}
-              title="Create a new Item Group Dashboard"
-            >
-              + New Item Group
-            </button>
+            <span className="kpi-sub">
+              {kpiStats.bestFlip ? kpiStats.bestFlip.name : "Find liquid spreads"}
+            </span>
           </div>
 
-          <div className="main-grid">
-            <div className="main-col">
-              <section className="card chart-card">
-                {viewedUntracked && (
-                  <div className="chart-preview-banner">
-                    <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                      <span style={{ fontSize: "16px" }}>👁️</span>
-                      <span style={{ fontSize: "13px" }}>
-                        Previewing <b>{viewedUntracked.name}</b> (Not on Watchlist)
-                      </span>
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        style={{ fontSize: "11px", padding: "4px 10px" }}
-                        onClick={() =>
-                          handleTrack({ item_id: viewedUntracked.item_id, name: viewedUntracked.name })
-                        }
-                      >
-                        + Track to Watchlist
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        style={{ fontSize: "11px", padding: "4px 8px" }}
-                        onClick={() => {
-                          setViewedUntracked(null);
-                          setFocusedId(activeCategoryItems[0]?.item_id ?? null);
-                        }}
-                      >
-                        Exit Preview ✕
-                      </button>
-                    </div>
-                  </div>
-                )}
+          <div className="kpi-card clickable" onClick={() => setActiveTab("scanner")}>
+            <span className="kpi-label">Group 4h Capacity</span>
+            <div className="kpi-value gold">
+              {kpiStats.total4hPotential > 0 ? `+${formatGP(kpiStats.total4hPotential)} gp` : "—"}
+            </div>
+            <span className="kpi-sub">
+              {kpiStats.profitableCount} profitable items (2% tax adj)
+            </span>
+          </div>
 
-                <div className="chart-controls">
-                  <div className="seg">
-                    {RANGES.map((r) => (
+          <div className="kpi-card clickable" onClick={() => setActiveTab("portfolio")}>
+            <span className="kpi-label">8 GE Slots Capital</span>
+            <div className="kpi-value">
+              {kpiStats.slotsCapital > 0 ? `${formatGP(kpiStats.slotsCapital)} gp` : `${activeGeSlotsCount} / 8`}
+            </div>
+            <span className={`kpi-sub ${kpiStats.nextResetSec === 0 ? "up" : ""}`}>
+              {activeGeSlotsCount > 0 && kpiStats.nextResetSec !== null
+                ? `${activeGeSlotsCount}/8 active · next ${formatDurationSeconds(kpiStats.nextResetSec)}`
+                : "All 8 slots idle"}
+            </span>
+          </div>
+
+          <div className="kpi-card clickable" onClick={() => setActiveTab("portfolio")}>
+            <span className="kpi-label">Net Portfolio Value</span>
+            <div className="kpi-value">{formatGP(netPortfolioVal)} gp</div>
+            <span className={`kpi-sub ${netPortfolioPL > 0 ? "up" : netPortfolioPL < 0 ? "down" : ""}`}>
+              Unrealized {netPortfolioPL >= 0 ? "+" : ""}{formatGP(netPortfolioPL)} gp
+            </span>
+          </div>
+
+          <div className="kpi-card clickable" onClick={() => setActiveTab("portfolio")}>
+            <span className="kpi-label">Realized Profit</span>
+            <div className={`kpi-value ${realizedPL > 0 ? "up" : realizedPL < 0 ? "down" : ""}`}>
+              {realizedPL >= 0 ? "+" : ""}{formatGP(realizedPL)} gp
+            </div>
+            <span className="kpi-sub">
+              {portfolioData?.realized_count ?? 0} closed flips
+              {kpiStats.bestFlip?.change_24h != null
+                ? ` · Top ${formatPct(kpiStats.bestFlip.change_24h)}`
+                : ""}
+            </span>
+          </div>
+        </section>
+
+        {activeTab === "dashboard" && (
+          <>
+            <div className="category-bar">
+              <div className="category-tabs">
+                <button
+                  type="button"
+                  className={`category-tab ${selectedCategory === "__ALL__" ? "active" : ""}`}
+                  onClick={() => setSelectedCategory("__ALL__")}
+                >
+                  All Items <span className="cat-count">{trackedData.length}</span>
+                </button>
+                {allCategories.map((cat) => {
+                  const count = trackedData.filter((t) => (t.group_name || "Default") === cat).length;
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      className={`category-tab ${selectedCategory === cat ? "active" : ""}`}
+                      onClick={() => setSelectedCategory(cat)}
+                    >
+                      {cat} <span className="cat-count">{count}</span>
+                      {cat !== "Default" && (
+                        <span
+                          className="cat-delete-btn"
+                          title={`Delete group "${cat}"`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteCategory(cat);
+                          }}
+                        >
+                          <Icon name="close" size={11} />
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost category-add-btn"
+                onClick={() => setCreateCategoryOpen(true)}
+              >
+                <Icon name="plus" size={12} /> New Group
+              </button>
+            </div>
+
+            <div className="main-grid">
+              <div className="main-col">
+                <section className="card chart-card">
+                  {viewedUntracked && (
+                    <div className="chart-preview-banner">
+                      <span>
+                        Previewing <strong>{viewedUntracked.name}</strong> (not on watchlist)
+                      </span>
+                      <div style={{ display: "flex", gap: "8px" }}>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => handleTrack(viewedUntracked)}
+                        >
+                          <Icon name="plus" size={12} /> Track
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => {
+                            setViewedUntracked(null);
+                            setFocusedId(activeCategoryItems[0]?.item_id ?? null);
+                          }}
+                        >
+                          Exit
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="chart-controls">
+                    <div className="seg">
+                      {RANGES.map((r) => (
+                        <button
+                          key={r}
+                          type="button"
+                          className={`seg-btn ${range === r ? "active" : ""}`}
+                          onClick={() => setRange(r)}
+                        >
+                          {r.toUpperCase()}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="seg">
                       <button
-                        key={r}
-                        className={"seg-btn" + (range === r ? " active" : "")}
-                        onClick={() => setRange(r)}
+                        type="button"
+                        className={`seg-btn ${mode === "price" ? "active" : ""}`}
+                        onClick={() => setMode("price")}
                       >
-                        {r.toUpperCase()}
+                        Price
                       </button>
-                    ))}
-                  </div>
-                  <div className="seg">
-                    <button
-                      className={"seg-btn" + (mode === "price" ? " active" : "")}
-                      onClick={() => setMode("price")}
-                      title="Absolute GP prices"
-                    >
-                      Actual Price
-                    </button>
-                    <button
-                      className={"seg-btn" + (mode === "percent" ? " active" : "")}
-                      onClick={() => setMode("percent")}
-                      title="Normalized to 0% at window start — compare items of any price"
-                    >
-                      % Change
-                    </button>
-                  </div>
-                  <div className="chart-toggles">
-                    <label className={single ? "" : "disabled"} title="Volume bars (single item)">
-                      <input
-                        type="checkbox"
-                        checked={showVolume}
-                        disabled={!single}
-                        onChange={(e) => setShowVolume(e.target.checked)}
-                      />{" "}
-                      Volume
-                    </label>
-                    <label
-                      className={single && mode === "price" ? "" : "disabled"}
-                      title="Instant buy/sell bands (single item, actual price)"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={showHighLow}
-                        disabled={!single || mode !== "price"}
-                        onChange={(e) => setShowHighLow(e.target.checked)}
-                      />{" "}
-                      High/Low
-                    </label>
-                    <label
-                      className={single && mode === "price" ? "" : "disabled"}
-                      title="Bollinger Bands (±2σ volatility envelope) & Volume-Weighted Average Price (VWAP)"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={showBollinger}
-                        disabled={!single || mode !== "price"}
-                        onChange={(e) => setShowBollinger(e.target.checked)}
-                      />{" "}
-                      ±2σ Bands &amp; VWAP
-                    </label>
-                    {MA_OPTIONS.map((k) => (
-                      <label
-                        key={k}
-                        className={single ? "" : "disabled"}
-                        title={`${k} moving average (single item)`}
+                      <button
+                        type="button"
+                        className={`seg-btn ${mode === "percent" ? "active" : ""}`}
+                        onClick={() => setMode("percent")}
                       >
+                        % Change
+                      </button>
+                    </div>
+
+                    <div className="seg" title="Chart style (single item, price mode)">
+                      <button
+                        type="button"
+                        className={`seg-btn ${chartStyle === "line" ? "active" : ""}`}
+                        onClick={() => setChartStyle("line")}
+                        style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}
+                      >
+                        <Icon name="chart" size={12} /> Line
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn ${chartStyle === "candles" ? "active" : ""}`}
+                        disabled={!single || mode !== "price"}
+                        onClick={() => setChartStyle("candles")}
+                        style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}
+                      >
+                        <Icon name="candles" size={12} /> Spread Bars
+                      </button>
+                    </div>
+
+                    <div className="seg" title="Synchronized indicator sub-pane (single item)">
+                      {(
+                        [
+                          ["none", "No Pane"],
+                          ["volume", "Vol"],
+                          ["rsi", "RSI 14"],
+                          ["spread", "Spread"],
+                        ] as [SubChartMode, string][]
+                      ).map(([m, label]) => (
+                        <button
+                          key={m}
+                          type="button"
+                          className={`seg-btn ${subMode === m ? "active" : ""}`}
+                          disabled={!single && m !== "none"}
+                          onClick={() => setSubMode(m)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="chart-toggles">
+                      <label className={single && mode === "price" ? "" : "disabled"}>
                         <input
                           type="checkbox"
-                          checked={maKeys.includes(k)}
-                          disabled={!single}
-                          onChange={(e) =>
-                            setMaKeys((keys) =>
-                              e.target.checked ? [...keys, k] : keys.filter((x) => x !== k)
-                            )
-                          }
+                          checked={showHighLow}
+                          disabled={!single || mode !== "price"}
+                          onChange={(e) => setShowHighLow(e.target.checked)}
                         />
-                        MA&nbsp;{k}
+                        Buy/Sell
                       </label>
-                    ))}
+                      <label className={single && mode === "price" ? "" : "disabled"}>
+                        <input
+                          type="checkbox"
+                          checked={showBollinger}
+                          disabled={!single || mode !== "price"}
+                          onChange={(e) => setShowBollinger(e.target.checked)}
+                        />
+                        ±2σ &amp; VWAP
+                      </label>
+                      {MA_OPTIONS.map((k) => (
+                        <label key={k} className={single ? "" : "disabled"}>
+                          <input
+                            type="checkbox"
+                            checked={maKeys.includes(k)}
+                            disabled={!single}
+                            onChange={(e) =>
+                              setMaKeys((keys) =>
+                                e.target.checked ? [...keys, k] : keys.filter((x) => x !== k)
+                              )
+                            }
+                          />
+                          MA {k}
+                        </label>
+                      ))}
+                    </div>
+
                     {focusedId && (
                       <span className="export-links">
                         <a href={api.exportUrl(focusedId, "csv", range)} download>
-                          CSV ⭳
+                          <Icon name="download" size={12} /> CSV
                         </a>
                         <a href={api.exportUrl(focusedId, "json", range)} download>
-                          JSON ⭳
+                          <Icon name="download" size={12} /> JSON
                         </a>
                       </span>
                     )}
                   </div>
-                </div>
 
-                <Suspense
-                  fallback={
-                    <div
-                      className="chart-canvas"
-                      style={{ display: "grid", placeItems: "center", color: "var(--fg-dim)" }}
-                    >
-                      Loading chart engine…
-                    </div>
-                  }
-                >
-                  <PriceChart
-                    series={series}
-                    mode={mode}
-                    showVolume={showVolume && single}
-                    showHighLow={showHighLow && single}
-                    showBollinger={showBollinger && single}
-                    maKeys={single ? maKeys : []}
-                    dark={dark}
-                    alerts={alertsData}
-                    portfolioItems={portfolioData?.items || []}
-                    onToggleItem={(id) =>
-                      setSelectedIds((s) => {
-                        const n = new Set(s);
-                        n.delete(id);
-                        return n;
-                      })
+                  <Suspense
+                    fallback={
+                      <div className="chart-canvas chart-loading-fallback">
+                        Loading chart...
+                      </div>
                     }
-                    onFocusItem={(id) => {
-                      setViewedUntracked(null);
-                      setFocusedId(id);
-                    }}
-                  />
-                </Suspense>
-              </section>
+                  >
+                    <PriceChart
+                      series={series}
+                      mode={mode}
+                      chartStyle={chartStyle}
+                      subMode={single ? subMode : "none"}
+                      showHighLow={showHighLow && single}
+                      showBollinger={showBollinger && single}
+                      maKeys={single ? maKeys : []}
+                      themeName={themeName}
+                      alerts={alertsData}
+                      portfolioItems={portfolioData?.items || []}
+                      onToggleItem={(id) =>
+                        setSelectedIds((s) => {
+                          const n = new Set(s);
+                          n.delete(id);
+                          return n;
+                        })
+                      }
+                      onFocusItem={(id) => {
+                        setViewedUntracked(null);
+                        setFocusedId(id);
+                      }}
+                    />
+                  </Suspense>
+                </section>
 
-              <TrackedList
-                items={activeCategoryItems}
-                allGroups={allCategories}
-                activeCategory={selectedCategory}
-                selectedIds={selectedIds}
-                focusedId={focusedId}
-                showTooltips={showTooltips}
-                onToggleChart={(id) =>
-                  setSelectedIds((s) => {
-                    const n = new Set(s);
-                    n.has(id) ? n.delete(id) : n.add(id);
-                    return n;
-                  })
-                }
-                onFocus={(id) => {
-                  setViewedUntracked(null);
-                  setFocusedId(id);
-                }}
-                onFavorite={handleFavorite}
-                onRemove={handleRemove}
-                onSetGroup={handleSetGroup}
-                onTrack={handleTrack}
-                onCreateCategory={() => setCreateCategoryOpen(true)}
-              />
+                <TrackedList
+                  items={activeCategoryItems}
+                  allGroups={allCategories}
+                  activeCategory={selectedCategory}
+                  selectedIds={selectedIds}
+                  focusedId={focusedId}
+                  showTooltips={showTooltips}
+                  onToggleChart={(id) =>
+                    setSelectedIds((s) => {
+                      const n = new Set(s);
+                      n.has(id) ? n.delete(id) : n.add(id);
+                      return n;
+                    })
+                  }
+                  onFocus={(id) => {
+                    setViewedUntracked(null);
+                    setFocusedId(id);
+                  }}
+                  onFavorite={(id, fav) => favoriteMutation.mutate({ id, fav })}
+                  onRemove={handleRemove}
+                  onSetGroup={(id, group) =>
+                    setGroupMutation.mutate(
+                      { id, group },
+                      {
+                        onSuccess: () => {
+                          if (!customCategories.includes(group)) {
+                            setCustomCategories((prev) => [...prev, group]);
+                          }
+                        },
+                      }
+                    )
+                  }
+                  onSendToSlot={(item) =>
+                    handleSendToSlot(
+                      item.item_id,
+                      item.name,
+                      item.sell_price || item.current_price || 1,
+                      item.buy_limit
+                    )
+                  }
+                  onTrack={handleTrack}
+                />
+              </div>
+
+              <div className="side-col">
+                <StatsPanel
+                  name={focusedName}
+                  itemId={focusedId}
+                  isTracked={focusedId ? trackedIdSet.has(focusedId) : false}
+                  stats={stats}
+                  trend={trend}
+                  onTrack={handleTrack}
+                  onSendToSlot={(id, n, price) =>
+                    handleSendToSlot(
+                      id,
+                      n,
+                      focusedTracked?.sell_price || price,
+                      focusedTracked?.buy_limit
+                    )
+                  }
+                  onOpenAlert={(id, n) =>
+                    setQuickAlertTarget({
+                      item_id: id,
+                      name: n,
+                      icon_url: focusedTracked?.icon_url,
+                      current_price: stats?.current_price,
+                      buy_price: focusedTracked?.buy_price,
+                      sell_price: focusedTracked?.sell_price,
+                    })
+                  }
+                />
+                <TopMovers onSelect={handleInspectItem} />
+              </div>
             </div>
+          </>
+        )}
 
-            <div className="side-col">
-              <StatsPanel
-                name={focusedName || null}
-                itemId={focusedId}
-                isTracked={focusedId ? trackedData.some((t) => t.item_id === focusedId) : false}
-                stats={stats}
-                trend={trend}
-                onTrack={handleTrack}
-              />
-              <TopMovers onSelect={handleMoverSelect} />
-            </div>
-          </div>
-        </>
-      )}
+        {activeTab === "scanner" && (
+          <Suspense fallback={lazyFallback}>
+            <ScannerView
+              trackedIds={trackedIdSet}
+              showTooltips={showTooltips}
+              onInspectItem={handleInspectItem}
+            />
+          </Suspense>
+        )}
 
-      {activeTab === "scanner" && (
-        <ScannerView
-          trackedIds={new Set(trackedData.map((t) => t.item_id))}
-          showTooltips={showTooltips}
-          onInspectItem={(itemId, name) => {
-            setActiveTab("dashboard");
-            handleMoverSelect(itemId, name);
-          }}
-        />
-      )}
-      {activeTab === "portfolio" && <PortfolioView />}
-      {activeTab === "recipes" && <RecipesView />}
+        {activeTab === "radar" && (
+          <Suspense fallback={lazyFallback}>
+            <MarketRadarView trackedIds={trackedIdSet} onInspectItem={handleInspectItem} />
+          </Suspense>
+        )}
+
+        {activeTab === "portfolio" && (
+          <Suspense fallback={lazyFallback}>
+            <PortfolioView themeName={themeName} onInspectItem={handleInspectItem} />
+          </Suspense>
+        )}
+
+        {activeTab === "recipes" && (
+          <Suspense fallback={lazyFallback}>
+            <RecipesView onInspectItem={handleInspectItem} />
+          </Suspense>
+        )}
+      </main>
+
+      <footer className="footer">
+        Price data © RuneScape Wiki real-time prices · Created by{" "}
+        <a href="https://github.com/dave-debugs" target="_blank" rel="noopener noreferrer">
+          dave-debugs
+        </a>{" "}
+        · Not affiliated with Jagex
+      </footer>
+
+      <CommandPalette
+        open={paletteOpen}
+        trackedIds={trackedIdSet}
+        onClose={() => setPaletteOpen(false)}
+        onInspectItem={(it) => handleInspectItem(it.item_id, it.name)}
+        onTrackItem={handleTrack}
+        onSendToSlot={(it: SearchResult) =>
+          handleSendToSlot(it.item_id, it.name, it.sell_price || it.current_price || 1, it.buy_limit)
+        }
+        onNavigateTab={setActiveTab}
+        onCollectNow={() =>
+          collectMutation.mutate(undefined, {
+            onSuccess: () => toast.info("Triggered price sync cycle"),
+          })
+        }
+        onOpenAlerts={() => setAlertsOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onSwitchTheme={handleSwitchTheme}
+      />
 
       <SettingsPanel
         open={settingsOpen}
@@ -743,35 +846,28 @@ function AppInner() {
         onClose={() => setSettingsOpen(false)}
         onSaved={() => {
           qc.invalidateQueries({ queryKey: ["settings"] });
-          toast.success("Settings saved successfully!");
+          toast.success("Settings saved");
         }}
       />
 
-      <AlertsManagerModal
-        open={alertsOpen}
-        onClose={() => setAlertsOpen(false)}
-      />
+      <AlertsManagerModal open={alertsOpen} onClose={() => setAlertsOpen(false)} />
+      <AlertModal target={quickAlertTarget} onClose={() => setQuickAlertTarget(null)} />
 
       <GroupModal
         open={createCategoryOpen}
         onClose={() => setCreateCategoryOpen(false)}
-        onSave={handleCreateCategory}
+        onSave={(_, categoryName) => {
+          const clean = categoryName.trim();
+          if (clean) {
+            if (!customCategories.includes(clean)) {
+              setCustomCategories((prev) => [...prev, clean]);
+            }
+            setSelectedCategory(clean);
+          }
+        }}
       />
 
       <ToastContainer />
-
-      <footer className="footer muted">
-        Price data © RuneScape Wiki real-time prices · Made by{" "}
-        <a
-          href="https://github.com/dave-debugs"
-          target="_blank"
-          rel="noopener noreferrer"
-          style={{ color: "inherit", textDecoration: "underline" }}
-        >
-          dave-debugs
-        </a>{" "}
-        · not affiliated with Jagex
-      </footer>
     </div>
   );
 }

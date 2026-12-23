@@ -1,23 +1,42 @@
-import { useState, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   useFlipScanner,
   useAlchScanner,
   useRecipeScanner,
+  useDecantScanner,
+  useShopRunsScanner,
+  useMachineScanner,
   useTrackItem,
   useCreateRecipe,
   useGeSlots,
   useUpsertGeSlot,
 } from "../hooks";
-import { formatGP, formatGPExact, formatPct, parseGPInput } from "../lib/format";
+import { formatDurationSeconds, formatGP, formatGPExact, formatPct, parseGPInput } from "../lib/format";
+import { useActiveGeAccount } from "../lib/account";
+import { readStorage, writeStorage } from "../lib/storage";
 import ItemTooltip from "./ItemTooltip";
+import DealBadge from "./DealBadge";
+import CopyGpButton from "./CopyGpButton";
+import Icon from "./Icons";
 import { useToast } from "../context/ToastContext";
-import type { FlipScannerItem, AlchScannerItem, ArbitrageRecipeItem } from "../types";
+import type {
+  FlipScannerItem,
+  AlchScannerItem,
+  ArbitrageRecipeItem,
+  DecantScannerItem,
+  InventionMachineItem,
+  MachineKey,
+  ShopRunItem,
+} from "../types";
 
 interface Props {
   trackedIds: Set<number>;
   onInspectItem: (itemId: number, name: string) => void;
   showTooltips?: boolean;
 }
+
+type ScannerTab = "flips" | "decant" | "machines" | "shops" | "recipes";
+type MachineViewMode = "manual_alch" | MachineKey;
 
 const BUDGET_PRESETS: { label: string; value: number | null }[] = [
   { label: "Any Budget", value: null },
@@ -28,24 +47,84 @@ const BUDGET_PRESETS: { label: string; value: number | null }[] = [
   { label: "≤ 500M gp", value: 500_000_000 },
 ];
 
+const SHOP_CATEGORIES = [
+  "all",
+  "Rune Shops",
+  "Slayer & Combat",
+  "Herblore & Crafting",
+  "Food & Farming",
+];
+
+function utcDayKey(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function secondsToNextUtcReset(): number {
+  const now = new Date();
+  const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0);
+  return Math.max(0, Math.floor((next - now.getTime()) / 1000));
+}
+
 export default function ScannerView({ trackedIds, onInspectItem, showTooltips = true }: Props) {
   const { addToast } = useToast();
-  const [subTab, setSubTab] = useState<"flips" | "alch" | "recipes">("flips");
+  const [activeAccount] = useActiveGeAccount();
+
+  const [subTab, setSubTab] = useState<ScannerTab>("flips");
   const [maxPrice, setMaxPrice] = useState<number | null>(null);
   const [minVolume, setMinVolume] = useState<number>(50);
   const [membersFilter, setMembersFilter] = useState<boolean | null>(null);
-  const [sortBy, setSortBy] = useState<string>("limit_profit");
+  const [sortBy, setSortBy] = useState<string>("deal_score");
   const [searchFilter, setSearchFilter] = useState<string>("");
 
-  const [alchMode, setAlchMode] = useState<"manual" | "machine">("manual");
-  const [recipeExecMode, setRecipeExecMode] = useState<"patient" | "instant">("patient");
+  const [execMode, setExecMode] = useState<"patient" | "instant">("patient");
+  const [decantTarget, setDecantTarget] = useState<"all" | "vial4" | "flask6">("all");
+  const [machineMode, setMachineMode] = useState<MachineViewMode>("plank");
+  const [shopCategory, setShopCategory] = useState<string>("all");
+  const [shopExecMode, setShopExecMode] = useState<"instant" | "patient">("instant");
 
+  const [todayKey, setTodayKey] = useState<string>(utcDayKey);
+  const [resetSecs, setResetSecs] = useState<number>(secondsToNextUtcReset);
+  const [completedShops, setCompletedShops] = useState<string[]>(() => {
+    const saved = readStorage<{ day: string; ids: string[] }>("shopRunsDone", { day: "", ids: [] });
+    return saved.day === utcDayKey() ? saved.ids : [];
+  });
+
+  const [calcItemId, setCalcItemId] = useState<number | null>(null);
+  const [calcLimit, setCalcLimit] = useState<number | null>(null);
   const [calcName, setCalcName] = useState<string>("Custom Flip");
   const [calcBuyRaw, setCalcBuyRaw] = useState<string>("1,000,000");
   const [calcSellRaw, setCalcSellRaw] = useState<string>("1,060,000");
   const [calcQtyRaw, setCalcQtyRaw] = useState<string>("10");
+  const [bankrollRaw, setBankrollRaw] = useState<string>("");
 
-  const { data: geSlots = [] } = useGeSlots();
+  useEffect(() => {
+    if (subTab !== "shops") return;
+    const id = window.setInterval(() => {
+      const k = utcDayKey();
+      if (k !== todayKey) {
+        setTodayKey(k);
+        setCompletedShops([]);
+        writeStorage("shopRunsDone", { day: k, ids: [] });
+      }
+      setResetSecs(secondsToNextUtcReset());
+    }, 1000);
+    return () => clearInterval(id);
+  }, [subTab, todayKey]);
+
+  const toggleShopDone = (shopId: string) => {
+    setCompletedShops((prev) => {
+      const next = prev.includes(shopId) ? prev.filter((x) => x !== shopId) : [...prev, shopId];
+      writeStorage("shopRunsDone", { day: todayKey, ids: next });
+      return next;
+    });
+  };
+
+  const resetShopsDone = () => {
+    setCompletedShops([]);
+    writeStorage("shopRunsDone", { day: todayKey, ids: [] });
+  };
+
+  const { data: geSlots = [] } = useGeSlots(activeAccount);
   const upsertSlotMut = useUpsertGeSlot();
   const createRecipeMut = useCreateRecipe();
   const trackMut = useTrackItem();
@@ -59,16 +138,38 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
     enabled: subTab === "flips",
   });
 
+  const decantQuery = useDecantScanner({
+    executionMode: execMode,
+    targetType: decantTarget,
+    minVolume,
+    sortBy,
+    enabled: subTab === "decant",
+  });
+
   const alchQuery = useAlchScanner({
     minVolume,
     members: membersFilter,
     sortBy,
-    mode: alchMode,
-    enabled: subTab === "alch",
+    mode: "manual",
+    enabled: subTab === "machines" && machineMode === "manual_alch",
+  });
+
+  const machineQuery = useMachineScanner({
+    machine: machineMode === "manual_alch" ? "alcher" : machineMode,
+    executionMode: execMode,
+    minVolume,
+    sortBy,
+    enabled: subTab === "machines" && machineMode !== "manual_alch",
+  });
+
+  const shopsQuery = useShopRunsScanner({
+    executionMode: shopExecMode,
+    category: shopCategory,
+    enabled: subTab === "shops",
   });
 
   const recipeQuery = useRecipeScanner({
-    executionMode: recipeExecMode,
+    executionMode: execMode,
     minVolume,
     sortBy,
     enabled: subTab === "recipes",
@@ -89,12 +190,13 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
         slot_index: targetSlot,
         item_id: itemId,
         offer_type: "buy",
-        target_price: buyOffer,
+        target_price: Math.max(1, Math.round(buyOffer)),
         quantity: limit && limit > 0 ? limit : 1,
         reset_timer: true,
+        account_name: activeAccount,
       },
       {
-        onSuccess: () => addToast(`Assigned ${name} to GE Slot #${targetSlot} (4h timer started)`, "success"),
+        onSuccess: () => addToast(`Assigned ${name} to [${activeAccount}] Slot #${targetSlot}`, "success"),
         onError: () => addToast(`Failed to assign ${name} to GE Slot`, "error"),
       }
     );
@@ -109,23 +211,38 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
         ingredients: item.ingredients.map((i) => ({ item_id: i.item_id, qty: i.qty })),
       },
       {
-        onSuccess: () => addToast(`Saved "${item.name}" to your Recipes tab!`, "success"),
-        onError: () => addToast(`Could not save recipe "${item.name}"`, "error"),
+        onSuccess: () => addToast(`Saved "${item.name}" to Crafting`, "success"),
+        onError: () => addToast(`Could not save "${item.name}"`, "error"),
       }
     );
   };
 
-  const loadIntoCalc = (name: string, buyOffer: number, sellTarget: number, limit: number | null) => {
+  const loadIntoCalc = (
+    itemId: number,
+    name: string,
+    buyOffer: number,
+    sellTarget: number,
+    limit: number | null
+  ) => {
+    setCalcItemId(itemId);
+    setCalcLimit(limit);
     setCalcName(name);
-    setCalcBuyRaw(String(buyOffer));
-    setCalcSellRaw(String(sellTarget));
-    setCalcQtyRaw(String(limit && limit > 0 ? limit : 1));
-    addToast(`Loaded ${name} into Flip Calculator`, "info");
+    setCalcBuyRaw(String(Math.round(buyOffer)));
+    setCalcSellRaw(String(Math.round(sellTarget)));
+    const bankroll = parseGPInput(bankrollRaw);
+    if (bankroll && bankroll > 0 && buyOffer > 0) {
+      const affordable = Math.max(1, Math.floor(bankroll / buyOffer));
+      setCalcQtyRaw(String(limit && limit > 0 ? Math.min(affordable, limit) : affordable));
+    } else {
+      setCalcQtyRaw(String(limit && limit > 0 ? limit : 1));
+    }
+    addToast(`Loaded ${name} into calculator`, "info");
   };
 
   const calcMetrics = useMemo(() => {
     const buy = Math.max(0, parseGPInput(calcBuyRaw) || 0);
     const sell = Math.max(0, parseGPInput(calcSellRaw) || 0);
+    const bankroll = Math.max(0, parseGPInput(bankrollRaw) || 0);
     const qty = Math.max(1, parseGPInput(calcQtyRaw) || 1);
     const taxPerItem = sell >= 50 ? Math.min(Math.floor(sell * 0.02), 50_000_000) : 0;
     const netPerItem = sell - taxPerItem - buy;
@@ -134,6 +251,8 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
     const totalCapital = buy * qty;
     const totalNet = netPerItem * qty;
     const totalTax = taxPerItem * qty;
+    const bankrollPct = bankroll > 0 ? Math.min(999, (totalCapital / bankroll) * 100) : null;
+    const maxAffordable = bankroll > 0 && buy > 0 ? Math.floor(bankroll / buy) : null;
     return {
       buy,
       sell,
@@ -145,41 +264,83 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
       totalCapital,
       totalNet,
       totalTax,
+      bankrollPct,
+      maxAffordable,
     };
-  }, [calcBuyRaw, calcSellRaw, calcQtyRaw]);
+  }, [calcBuyRaw, calcSellRaw, calcQtyRaw, bankrollRaw]);
+
+  const q = searchFilter.trim().toLowerCase();
 
   const filteredFlips = useMemo(() => {
     const list = flipQuery.data || [];
-    if (!searchFilter.trim()) return list;
-    const q = searchFilter.toLowerCase();
-    return list.filter((i) => i.name.toLowerCase().includes(q));
-  }, [flipQuery.data, searchFilter]);
+    return q ? list.filter((i) => i.name.toLowerCase().includes(q)) : list;
+  }, [flipQuery.data, q]);
+
+  const filteredDecants = useMemo(() => {
+    const list = decantQuery.data || [];
+    return q
+      ? list.filter(
+          (i) => i.source_name.toLowerCase().includes(q) || i.target_name.toLowerCase().includes(q)
+        )
+      : list;
+  }, [decantQuery.data, q]);
 
   const filteredAlchs = useMemo(() => {
     const list = alchQuery.data?.items || [];
-    if (!searchFilter.trim()) return list;
-    const q = searchFilter.toLowerCase();
-    return list.filter((i) => i.name.toLowerCase().includes(q));
-  }, [alchQuery.data, searchFilter]);
+    return q ? list.filter((i) => i.name.toLowerCase().includes(q)) : list;
+  }, [alchQuery.data, q]);
+
+  const filteredMachines = useMemo(() => {
+    const list = machineQuery.data?.items || [];
+    return q
+      ? list.filter(
+          (i) => i.name.toLowerCase().includes(q) || i.input_name.toLowerCase().includes(q)
+        )
+      : list;
+  }, [machineQuery.data, q]);
+
+  const filteredShops = useMemo(() => {
+    const list = shopsQuery.data?.items || [];
+    return q
+      ? list.filter(
+          (i) => i.name.toLowerCase().includes(q) || i.shops.toLowerCase().includes(q)
+        )
+      : list;
+  }, [shopsQuery.data, q]);
 
   const filteredRecipes = useMemo(() => {
     const list = recipeQuery.data || [];
-    if (!searchFilter.trim()) return list;
-    const q = searchFilter.toLowerCase();
-    return list.filter(
-      (i) =>
-        i.name.toLowerCase().includes(q) ||
-        i.ingredients.some((ing) => ing.name.toLowerCase().includes(q))
-    );
-  }, [recipeQuery.data, searchFilter]);
+    return q
+      ? list.filter(
+          (i) =>
+            i.name.toLowerCase().includes(q) ||
+            i.ingredients.some((ing) => ing.name.toLowerCase().includes(q))
+        )
+      : list;
+  }, [recipeQuery.data, q]);
 
+  const shopDoneSet = useMemo(() => new Set(completedShops), [completedShops]);
+  const shopRemainingProfit = useMemo(() => {
+    return (shopsQuery.data?.items || []).reduce((acc, it) => {
+      if (it.daily_net_profit > 0 && !shopDoneSet.has(it.id)) return acc + it.daily_net_profit;
+      return acc;
+    }, 0);
+  }, [shopsQuery.data, shopDoneSet]);
+
+  const sortHeader = (label: string, key: string, cls = "num") => (
+    <th className={`${cls} sortable`} onClick={() => setSortBy(key)}>
+      {label}
+      {sortBy === key ? " ▼" : ""}
+    </th>
+  );
+
+  const divChargePrice = machineQuery.data?.divine_charge_price ?? alchQuery.data?.divine_charge_price ?? 85000;
   const natPrice = alchQuery.data?.nature_rune_price ?? 350;
-  const castCost = alchQuery.data?.cast_cost ?? natPrice;
 
   return (
     <div className="scanner-layout">
       <div className="scanner-main">
-        <section className="card scanner-panel">
+        <section className="card">
           <div className="scanner-header">
             <div className="scanner-mode-tabs">
               <button
@@ -187,27 +348,50 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
                 className={`scanner-mode-btn ${subTab === "flips" ? "active" : ""}`}
                 onClick={() => setSubTab("flips")}
               >
-                <span className="scanner-mode-title">Smart Flip Finder</span>
-                <span className="scanner-mode-sub">2% GE Tax &amp; 4h Buy Limit Matrix</span>
+                <span className="scanner-mode-title" style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                  <Icon name="coins" size={14} /> Flip Finder
+                </span>
+                <span className="scanner-mode-sub">2% Tax · 4h Limits · Tiers</span>
               </button>
               <button
                 type="button"
-                className={`scanner-mode-btn ${subTab === "alch" ? "active" : ""}`}
-                onClick={() => setSubTab("alch")}
+                className={`scanner-mode-btn ${subTab === "decant" ? "active" : ""}`}
+                onClick={() => setSubTab("decant")}
               >
-                <span className="scanner-mode-title">High Level Alchemy</span>
-                <span className="scanner-mode-sub">
-                  {alchMode === "machine" ? "Auto-Alcher Mk. II" : "Manual Cast"}:{" "}
-                  <strong>{castCost.toLocaleString()} gp/alch</strong>
+                <span className="scanner-mode-title" style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                  <Icon name="flask" size={14} /> Potion Decanting
                 </span>
+                <span className="scanner-mode-sub">(1)–(3) → (4) &amp; (6) Flasks</span>
+              </button>
+              <button
+                type="button"
+                className={`scanner-mode-btn ${subTab === "machines" ? "active" : ""}`}
+                onClick={() => setSubTab("machines")}
+              >
+                <span className="scanner-mode-title" style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                  <Icon name="cog" size={14} /> Invention &amp; Alch
+                </span>
+                <span className="scanner-mode-sub">Alcher · Plank · Tanner · DX</span>
+              </button>
+              <button
+                type="button"
+                className={`scanner-mode-btn ${subTab === "shops" ? "active" : ""}`}
+                onClick={() => setSubTab("shops")}
+              >
+                <span className="scanner-mode-title" style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                  <Icon name="shop" size={14} /> Daily Shop Runs
+                </span>
+                <span className="scanner-mode-sub">00:00 UTC Reset Route</span>
               </button>
               <button
                 type="button"
                 className={`scanner-mode-btn ${subTab === "recipes" ? "active" : ""}`}
                 onClick={() => setSubTab("recipes")}
               >
-                <span className="scanner-mode-title">Crafting &amp; Arbitrage</span>
-                <span className="scanner-mode-sub">Potions, Smithing &amp; Combinations</span>
+                <span className="scanner-mode-title" style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                  <Icon name="anvil" size={14} /> Crafting Arbitrage
+                </span>
+                <span className="scanner-mode-sub">Potions &amp; Combinations</span>
               </button>
             </div>
 
@@ -215,7 +399,7 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
               <input
                 type="text"
                 className="scanner-search-input"
-                placeholder="Filter item or ingredient…"
+                placeholder={subTab === "shops" ? "Filter item or NPC shop…" : "Filter item or ingredient…"}
                 value={searchFilter}
                 onChange={(e) => setSearchFilter(e.target.value)}
               />
@@ -236,25 +420,44 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
                 </div>
               )}
 
-              {subTab === "alch" && (
+              {subTab === "decant" && (
                 <div className="filter-group">
-                  <label>Alch Mode</label>
+                  <label>Target</label>
                   <select
-                    value={alchMode}
-                    onChange={(e) => setAlchMode(e.target.value as "manual" | "machine")}
+                    value={decantTarget}
+                    onChange={(e) => setDecantTarget(e.target.value as "all" | "vial4" | "flask6")}
                   >
-                    <option value="manual">Manual Cast (Nature Rune)</option>
-                    <option value="machine">Auto-Alcher Mk. II (+Fire/Charge)</option>
+                    <option value="all">All Targets</option>
+                    <option value="vial4">To (4) Vials</option>
+                    <option value="flask6">To (6) Flasks</option>
                   </select>
                 </div>
               )}
 
-              {subTab === "recipes" && (
+              {subTab === "machines" && (
+                <div className="filter-group">
+                  <label>Machine / Cast</label>
+                  <select
+                    value={machineMode}
+                    onChange={(e) => setMachineMode(e.target.value as MachineViewMode)}
+                  >
+                    <option value="plank">Plank Maker Mk. II (600/day)</option>
+                    <option value="tanner">Hide Tanner Mk. II (4,800/day)</option>
+                    <option value="potion">Potion Producer DX (1,440/day)</option>
+                    <option value="alcher">Auto-Alcher Mk. II (600/day)</option>
+                    <option value="manual_alch">Manual High Alch (Nature Rune)</option>
+                  </select>
+                </div>
+              )}
+
+              {(subTab === "decant" ||
+                subTab === "recipes" ||
+                (subTab === "machines" && machineMode !== "manual_alch" && machineMode !== "alcher")) && (
                 <div className="filter-group">
                   <label>Execution</label>
                   <select
-                    value={recipeExecMode}
-                    onChange={(e) => setRecipeExecMode(e.target.value as "patient" | "instant")}
+                    value={execMode}
+                    onChange={(e) => setExecMode(e.target.value as "patient" | "instant")}
                   >
                     <option value="patient">Patient (Slow Buy/Sell)</option>
                     <option value="instant">Instant (Insta Buy/Sell)</option>
@@ -262,21 +465,48 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
                 </div>
               )}
 
-              <div className="filter-group">
-                <label>Min 24h Vol</label>
-                <select
-                  value={minVolume}
-                  onChange={(e) => setMinVolume(Number(e.target.value))}
-                >
-                  <option value={0}>Any Volume</option>
-                  <option value={50}>50+ / day</option>
-                  <option value={500}>500+ / day</option>
-                  <option value={5000}>5,000+ / day</option>
-                  <option value={25000}>25,000+ / day</option>
-                </select>
-              </div>
+              {subTab === "shops" && (
+                <>
+                  <div className="filter-group">
+                    <label>Category</label>
+                    <select value={shopCategory} onChange={(e) => setShopCategory(e.target.value)}>
+                      {SHOP_CATEGORIES.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat === "all" ? "All Categories" : cat}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="filter-group">
+                    <label>GE Sell Mode</label>
+                    <select
+                      value={shopExecMode}
+                      onChange={(e) => setShopExecMode(e.target.value as "instant" | "patient")}
+                    >
+                      <option value="instant">Instant Sell</option>
+                      <option value="patient">Patient Sell</option>
+                    </select>
+                  </div>
+                </>
+              )}
 
-              {subTab !== "recipes" && (
+              {subTab !== "shops" && (
+                <div className="filter-group">
+                  <label>Min 24h Vol</label>
+                  <select
+                    value={minVolume}
+                    onChange={(e) => setMinVolume(Number(e.target.value))}
+                  >
+                    <option value={0}>Any Volume</option>
+                    <option value={50}>50+ / day</option>
+                    <option value={500}>500+ / day</option>
+                    <option value={5000}>5,000+ / day</option>
+                    <option value={25000}>25,000+ / day</option>
+                  </select>
+                </div>
+              )}
+
+              {(subTab === "flips" || (subTab === "machines" && machineMode === "manual_alch")) && (
                 <div className="filter-group">
                   <label>Access</label>
                   <select
@@ -293,16 +523,19 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
                 </div>
               )}
 
-              <div className="filter-group">
-                <label>Rank By</label>
-                <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
-                  <option value="limit_profit">4h Limit Profit</option>
-                  <option value="net_profit">Profit per Item</option>
-                  <option value="roi">ROI %</option>
-                  <option value="volume">24h Volume</option>
-                  <option value="liquidity">Liquidity &amp; Fill Speed</option>
-                </select>
-              </div>
+              {subTab !== "shops" && (
+                <div className="filter-group">
+                  <label>Rank By</label>
+                  <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
+                    <option value="deal_score">Confidence Tier</option>
+                    <option value="limit_profit">Period Max Profit</option>
+                    <option value="net_profit">Profit per Item</option>
+                    <option value="roi">ROI %</option>
+                    <option value="volume">24h Volume</option>
+                    <option value="liquidity">Liquidity &amp; Fill Speed</option>
+                  </select>
+                </div>
+              )}
             </div>
           </div>
 
@@ -312,36 +545,29 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
                 <thead>
                   <tr>
                     <th>Item</th>
-                    <th className="num" title="Slow Buy Offer (Instant Sell / Low)">Buy Offer</th>
-                    <th className="num" title="Slow Sell Target (Instant Buy / High)">Sell Target</th>
-                    <th className="num" title="2% GE Tax deducted on sale">2% Tax</th>
-                    <th className="num" title="Net profit per item after 2% tax">Net / Item</th>
-                    <th className="num" title="Return on Investment %">ROI %</th>
-                    <th className="num" title="24-Hour Trade Volume & Estimated 4h Limit Fill Time">Vol / Est. Fill</th>
-                    <th className="num" title="4-Hour GE Buy Limit">4h Limit</th>
-                    <th className="num" title="Net Profit × 4-Hour Buy Limit">4h Max Profit</th>
+                    {sortHeader("Tier", "deal_score", "center")}
+                    <th className="num">Buy Offer</th>
+                    <th className="num">Sell Target</th>
+                    <th className="num">2% Tax</th>
+                    {sortHeader("Net / Item", "net_profit")}
+                    {sortHeader("ROI %", "roi")}
+                    {sortHeader("Vol / Fill", "liquidity")}
+                    <th className="num">4h Limit</th>
+                    {sortHeader("4h Max Profit", "limit_profit")}
                     <th className="num">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {flipQuery.isLoading ? (
-                    <tr>
-                      <td colSpan={10} className="empty-cell">
-                        Scanning Grand Exchange spreads...
-                      </td>
-                    </tr>
+                    <tr><td colSpan={11} className="empty-cell">Loading flips...</td></tr>
                   ) : filteredFlips.length === 0 ? (
-                    <tr>
-                      <td colSpan={10} className="empty-cell">
-                        No flips match the current filters. Try relaxing the budget or volume filter.
-                      </td>
-                    </tr>
+                    <tr><td colSpan={11} className="empty-cell">No flips match the current filters.</td></tr>
                   ) : (
                     filteredFlips.map((item: FlipScannerItem) => {
                       const isTracked = trackedIds.has(item.item_id);
                       return (
                         <tr key={item.item_id} onClick={() => onInspectItem(item.item_id, item.name)}>
-                          <td className="item-cell">
+                          <td>
                             <ItemTooltip
                               enabled={showTooltips}
                               itemId={item.item_id}
@@ -357,19 +583,30 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
                             >
                               <div className="scanner-item-wrap">
                                 {item.icon_url ? (
-                                  <img src={item.icon_url} alt="" className="item-icon" loading="lazy" />
+                                  <img src={item.icon_url} alt="" className="item-icon sm" loading="lazy" />
                                 ) : (
-                                  <span className="item-icon placeholder" />
+                                  <span className="item-icon sm placeholder" />
                                 )}
                                 <span className="item-name">{item.name}</span>
-                                {item.members && (
-                                  <span className="badge members" title="Members">M</span>
-                                )}
+                                {item.members && <span className="badge members">M</span>}
                               </div>
                             </ItemTooltip>
                           </td>
-                          <td className="num" title={formatGPExact(item.sell_price)}>{formatGP(item.sell_price)}</td>
-                          <td className="num" title={formatGPExact(item.buy_price)}>{formatGP(item.buy_price)}</td>
+                          <td className="center">
+                            <DealBadge score={item.deal_score} tier={item.deal_tier} />
+                          </td>
+                          <td className="num" title={formatGPExact(item.sell_price)}>
+                            <span className="price-with-copy">
+                              {formatGP(item.sell_price)}
+                              <CopyGpButton value={item.sell_price} label="Buy offer" />
+                            </span>
+                          </td>
+                          <td className="num" title={formatGPExact(item.buy_price)}>
+                            <span className="price-with-copy">
+                              {formatGP(item.buy_price)}
+                              <CopyGpButton value={item.buy_price} label="Sell target" />
+                            </span>
+                          </td>
                           <td className="num muted">-{formatGP(item.tax)}</td>
                           <td className="num up">+{formatGP(item.net_profit)}</td>
                           <td className="num up">{formatPct(item.roi_pct)}</td>
@@ -386,39 +623,32 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
                                       ? "var(--warn)"
                                       : "var(--fg-dim)",
                                 }}
-                                title={`Liquidity Score: ${item.liquidity_score ?? 0}/100 (Est. ${item.est_fill_hours ?? "?"}h to fill 4h limit at 25% market capture)`}
                               >
                                 {item.liquidity_rating}
                                 {item.est_fill_hours != null ? ` · ~${item.est_fill_hours}h` : ""}
                               </div>
                             )}
                           </td>
-                          <td className="num">
-                            {item.buy_limit ? item.buy_limit.toLocaleString() : "—"}
-                          </td>
-                          <td className="num profit-highlight">
-                            +{formatGP(item.limit_profit_4h)}
-                          </td>
+                          <td className="num">{item.buy_limit ? item.buy_limit.toLocaleString() : "—"}</td>
+                          <td className="num profit-highlight">+{formatGP(item.limit_profit_4h)}</td>
                           <td className="num actions-cell" onClick={(e) => e.stopPropagation()}>
                             <button
                               type="button"
                               className="btn-mini"
-                              title="Load into Flip Calculator"
                               onClick={() =>
-                                loadIntoCalc(item.name, item.sell_price, item.buy_price, item.buy_limit)
+                                loadIntoCalc(item.item_id, item.name, item.sell_price, item.buy_price, item.buy_limit)
                               }
                             >
-                              Calc
+                              Size
                             </button>
                             <button
                               type="button"
                               className="btn-mini"
-                              title="Assign to an open GE Slot & start 4-hour buy limit timer"
                               onClick={() =>
                                 handleSendToGeSlot(item.item_id, item.name, item.sell_price, item.buy_limit)
                               }
                             >
-                              → Slot
+                              Slot
                             </button>
                             <button
                               type="button"
@@ -438,107 +668,196 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
             </div>
           )}
 
-          {subTab === "alch" && (
+          {subTab === "decant" && (
             <div className="table-scroll">
               <table className="table scanner-table">
                 <thead>
                   <tr>
+                    <th>Decant Route</th>
+                    {sortHeader("Tier", "deal_score", "center")}
+                    <th className="num">Input Cost</th>
+                    <th className="num">Output Price</th>
+                    <th className="num">2% Tax</th>
+                    {sortHeader("Net / Out", "net_profit")}
+                    {sortHeader("ROI %", "roi")}
+                    {sortHeader("24h Vol", "volume")}
+                    <th className="num">4h Max Out</th>
+                    {sortHeader("4h Profit", "limit_profit")}
+                    <th className="num">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {decantQuery.isLoading ? (
+                    <tr><td colSpan={11} className="empty-cell">Loading decant prices...</td></tr>
+                  ) : filteredDecants.length === 0 ? (
+                    <tr><td colSpan={11} className="empty-cell">No profitable decanting routes match these filters.</td></tr>
+                  ) : (
+                    filteredDecants.map((d: DecantScannerItem) => {
+                      const isTracked = trackedIds.has(d.target_item_id);
+                      return (
+                        <tr
+                          key={`${d.source_item_id}-${d.target_item_id}`}
+                          onClick={() => onInspectItem(d.target_item_id, d.target_name)}
+                        >
+                          <td>
+                            <div className="scanner-item-wrap">
+                              {d.target_icon_url ? (
+                                <img src={d.target_icon_url} alt="" className="item-icon sm" loading="lazy" />
+                              ) : (
+                                <span className="item-icon sm placeholder" />
+                              )}
+                              <div>
+                                <div className="item-name">
+                                  {d.target_name}
+                                  <span className="badge members" style={{ marginLeft: "6px" }}>
+                                    {d.target_type === "flask6" ? "Flask 6" : "Vial 4"}
+                                  </span>
+                                </div>
+                                <div className="muted" style={{ fontSize: "11px" }}>
+                                  {d.inputs_per_output}x {d.source_name} ({formatGP(d.source_unit_cost)})
+                                  {d.flask_cost > 0 ? ` + Flask (${formatGP(d.flask_cost)})` : " (Free decant)"}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="center"><DealBadge score={d.deal_score} tier={d.deal_tier} /></td>
+                          <td className="num">
+                            <span className="price-with-copy">
+                              {formatGP(d.input_cost)}
+                              <CopyGpButton value={d.source_unit_cost} label={`Buy ${d.source_name}`} />
+                            </span>
+                          </td>
+                          <td className="num">
+                            <span className="price-with-copy">
+                              {formatGP(d.output_price)}
+                              <CopyGpButton value={d.output_price} label={`Sell ${d.target_name}`} />
+                            </span>
+                          </td>
+                          <td className="num muted">-{formatGP(d.tax)}</td>
+                          <td className="num up">+{formatGP(d.net_profit)}</td>
+                          <td className="num up">{formatPct(d.roi_pct)}</td>
+                          <td className="num">{formatGP(d.volume_24h)}</td>
+                          <td className="num">{d.max_outputs_4h.toLocaleString()}</td>
+                          <td className="num profit-highlight">+{formatGP(d.limit_profit_4h)}</td>
+                          <td className="num actions-cell" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              className="btn-mini"
+                              onClick={() =>
+                                loadIntoCalc(
+                                  d.source_item_id,
+                                  `${d.source_name} → ${d.target_name}`,
+                                  d.input_cost,
+                                  d.output_price,
+                                  d.max_outputs_4h
+                                )
+                              }
+                            >
+                              Size
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-mini"
+                              title={`Queue ${d.source_name} buy offer`}
+                              onClick={() =>
+                                handleSendToGeSlot(
+                                  d.source_item_id,
+                                  d.source_name,
+                                  d.source_unit_cost,
+                                  d.source_buy_limit
+                                )
+                              }
+                            >
+                              Slot
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn-mini ${isTracked ? "tracked-pill" : "btn-track-pill"}`}
+                              disabled={isTracked}
+                              onClick={() => handleTrack(d.target_item_id, d.target_name)}
+                            >
+                              {isTracked ? "Tracked" : "+ Track"}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {subTab === "machines" && machineMode === "manual_alch" && (
+            <div className="table-scroll">
+              <div className="shop-summary-bar">
+                <span className="muted">
+                  Manual High Level Alchemy · Nature rune: <strong>{natPrice.toLocaleString()} gp</strong>
+                </span>
+              </div>
+              <table className="table scanner-table">
+                <thead>
+                  <tr>
                     <th>Item</th>
-                    <th className="num" title="GE Buy Price">Buy Cost</th>
-                    <th className="num" title="Rune + Charge Cost per Alch">
-                      {alchMode === "machine" ? "Machine Cost" : "Nature Rune"}
-                    </th>
-                    <th className="num" title="Coins produced by High Level Alchemy">High Alch</th>
-                    <th className="num" title="High Alch - (Buy Cost + Cast Cost)">Profit / Alch</th>
-                    <th className="num">ROI %</th>
-                    <th className="num">24h Vol</th>
+                    {sortHeader("Tier", "deal_score", "center")}
+                    <th className="num">Buy Cost</th>
+                    <th className="num">Nature Rune</th>
+                    <th className="num">High Alch</th>
+                    {sortHeader("Profit / Alch", "net_profit")}
+                    {sortHeader("ROI %", "roi")}
+                    {sortHeader("24h Vol", "volume")}
                     <th className="num">4h Limit</th>
-                    <th className="num" title="Profit per Alch × 4h Buy Limit">
-                      {alchMode === "machine" ? "24h Machine (600x)" : "4h Alch Profit"}
-                    </th>
+                    {sortHeader("4h Alch Profit", "limit_profit")}
                     <th className="num">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {alchQuery.isLoading ? (
-                    <tr>
-                      <td colSpan={10} className="empty-cell">
-                        Scanning High Level Alchemy values...
-                      </td>
-                    </tr>
+                    <tr><td colSpan={11} className="empty-cell">Loading alch prices...</td></tr>
                   ) : filteredAlchs.length === 0 ? (
-                    <tr>
-                      <td colSpan={10} className="empty-cell">
-                        No alchemy items match the current filters.
-                      </td>
-                    </tr>
+                    <tr><td colSpan={11} className="empty-cell">No alchemy items match the current filters.</td></tr>
                   ) : (
                     filteredAlchs.map((item: AlchScannerItem) => {
                       const isTracked = trackedIds.has(item.item_id);
                       const isPos = item.net_profit >= 0;
-                      const capProfit =
-                        alchMode === "machine"
-                          ? (item.machine_profit_24h ?? item.net_profit * 600)
-                          : item.limit_profit_4h;
                       return (
                         <tr key={item.item_id} onClick={() => onInspectItem(item.item_id, item.name)}>
-                          <td className="item-cell">
-                            <ItemTooltip
-                              enabled={showTooltips}
-                              itemId={item.item_id}
-                              name={item.name}
-                              iconUrl={item.icon_url}
-                              description={item.description}
-                              members={item.members}
-                              buyLimit={item.buy_limit}
-                              highAlch={item.highalch}
-                              buyPrice={item.buy_price}
-                              sellPrice={item.sell_price}
-                              wikiUrl={item.wiki_url}
-                            >
-                              <div className="scanner-item-wrap">
-                                {item.icon_url ? (
-                                  <img src={item.icon_url} alt="" className="item-icon" loading="lazy" />
-                                ) : (
-                                  <span className="item-icon placeholder" />
-                                )}
-                                <span className="item-name">{item.name}</span>
-                                {item.members && (
-                                  <span className="badge members" title="Members">M</span>
-                                )}
-                              </div>
-                            </ItemTooltip>
+                          <td>
+                            <div className="scanner-item-wrap">
+                              {item.icon_url ? (
+                                <img src={item.icon_url} alt="" className="item-icon sm" loading="lazy" />
+                              ) : (
+                                <span className="item-icon sm placeholder" />
+                              )}
+                              <span className="item-name">{item.name}</span>
+                              {item.members && <span className="badge members">M</span>}
+                            </div>
                           </td>
-                          <td className="num">{formatGP(item.sell_price)}</td>
-                          <td className="num muted">
-                            {(item.cast_cost ?? item.nature_rune_price).toLocaleString()} gp
+                          <td className="center"><DealBadge score={item.deal_score} tier={item.deal_tier} /></td>
+                          <td className="num">
+                            <span className="price-with-copy">
+                              {formatGP(item.sell_price)}
+                              <CopyGpButton value={item.sell_price} label="Buy cost" />
+                            </span>
                           </td>
+                          <td className="num muted">{item.nature_rune_price.toLocaleString()} gp</td>
                           <td className="num">{formatGP(item.highalch)}</td>
                           <td className={`num ${isPos ? "up" : "down"}`}>
-                            {isPos ? "+" : ""}
-                            {formatGP(item.net_profit)}
+                            {isPos ? "+" : ""}{formatGP(item.net_profit)}
                           </td>
-                          <td className={`num ${isPos ? "up" : "down"}`}>
-                            {formatPct(item.roi_pct)}
-                          </td>
+                          <td className={`num ${isPos ? "up" : "down"}`}>{formatPct(item.roi_pct)}</td>
                           <td className="num">{formatGP(item.volume_24h)}</td>
-                          <td className="num">
-                            {item.buy_limit ? item.buy_limit.toLocaleString() : "—"}
-                          </td>
+                          <td className="num">{item.buy_limit ? item.buy_limit.toLocaleString() : "—"}</td>
                           <td className={`num ${isPos ? "profit-highlight" : "down"}`}>
-                            {isPos ? "+" : ""}
-                            {formatGP(capProfit)}
+                            {isPos ? "+" : ""}{formatGP(item.limit_profit_4h)}
                           </td>
                           <td className="num actions-cell" onClick={(e) => e.stopPropagation()}>
                             <button
                               type="button"
                               className="btn-mini"
-                              title="Assign to GE Slot"
-                              onClick={() =>
-                                handleSendToGeSlot(item.item_id, item.name, item.sell_price, item.buy_limit)
-                              }
+                              onClick={() => handleSendToGeSlot(item.item_id, item.name, item.sell_price, item.buy_limit)}
                             >
-                              → Slot
+                              Slot
                             </button>
                             <button
                               type="button"
@@ -549,6 +868,219 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
                               {isTracked ? "Tracked" : "+ Track"}
                             </button>
                           </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {subTab === "machines" && machineMode !== "manual_alch" && (
+            <div className="table-scroll">
+              <div className="shop-summary-bar">
+                <span>
+                  <strong>{machineQuery.data?.machine_name || "Invention Machine"}</strong>
+                  {" · "}
+                  {machineQuery.data?.units_per_hour ?? 0}/hr ({(machineQuery.data?.units_per_day ?? 0).toLocaleString()}/day)
+                  {" · "}
+                  {machineQuery.data?.charges_per_day ?? 0} charges/day
+                </span>
+                <span className="muted">
+                  Divine Charge: <strong>{divChargePrice.toLocaleString()} gp</strong>
+                  {" · "}
+                  Energy/unit: <strong>{(machineQuery.data?.charge_cost_per_unit ?? 0).toLocaleString()} gp</strong>
+                </span>
+              </div>
+              <table className="table scanner-table">
+                <thead>
+                  <tr>
+                    <th>Output &amp; Input</th>
+                    {sortHeader("Tier", "deal_score", "center")}
+                    <th className="num">Input Cost</th>
+                    <th className="num">Charge / Mats</th>
+                    <th className="num">Output Price</th>
+                    {sortHeader("Net / Unit", "net_profit")}
+                    {sortHeader("ROI %", "roi")}
+                    {sortHeader("24h Vol", "volume")}
+                    <th className="num">GP / hr</th>
+                    {sortHeader("24h Profit", "limit_profit")}
+                    <th className="num">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {machineQuery.isLoading ? (
+                    <tr><td colSpan={11} className="empty-cell">Loading machine profits...</td></tr>
+                  ) : filteredMachines.length === 0 ? (
+                    <tr><td colSpan={11} className="empty-cell">No machine conversions match these filters.</td></tr>
+                  ) : (
+                    filteredMachines.map((m: InventionMachineItem) => {
+                      const isTracked = trackedIds.has(m.item_id);
+                      const isPos = m.net_profit >= 0;
+                      return (
+                        <tr key={`${m.input_item_id}-${m.item_id}`} onClick={() => onInspectItem(m.item_id, m.name)}>
+                          <td>
+                            <div className="scanner-item-wrap">
+                              {m.icon_url ? (
+                                <img src={m.icon_url} alt="" className="item-icon sm" loading="lazy" />
+                              ) : (
+                                <span className="item-icon sm placeholder" />
+                              )}
+                              <div>
+                                <div className="item-name">{m.name}</div>
+                                <div className="muted" style={{ fontSize: "11px" }}>{m.input_label}</div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="center"><DealBadge score={m.deal_score} tier={m.deal_tier} /></td>
+                          <td className="num">
+                            <span className="price-with-copy">
+                              {formatGP(m.input_cost)}
+                              <CopyGpButton value={m.input_cost} label={`Buy ${m.input_name}`} />
+                            </span>
+                          </td>
+                          <td className="num muted">{m.extra_cost.toLocaleString()} gp</td>
+                          <td className="num">
+                            <span className="price-with-copy">
+                              {formatGP(m.output_price)}
+                              <CopyGpButton value={m.output_price} label={`Sell ${m.name}`} />
+                            </span>
+                          </td>
+                          <td className={`num ${isPos ? "up" : "down"}`}>
+                            {isPos ? "+" : ""}{formatGP(m.net_profit)}
+                          </td>
+                          <td className={`num ${isPos ? "up" : "down"}`}>{formatPct(m.roi_pct)}</td>
+                          <td className="num">{formatGP(m.volume_24h)}</td>
+                          <td className={`num ${isPos ? "up" : "down"}`}>
+                            {isPos ? "+" : ""}{formatGP(m.hourly_profit)}
+                          </td>
+                          <td className={`num ${isPos ? "profit-highlight" : "down"}`}>
+                            {isPos ? "+" : ""}{formatGP(m.daily_profit_24h)}
+                          </td>
+                          <td className="num actions-cell" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              className="btn-mini"
+                              title={`Queue ${m.input_name} buy offer`}
+                              onClick={() =>
+                                handleSendToGeSlot(m.input_item_id, m.input_name, m.input_cost, m.buy_limit)
+                              }
+                            >
+                              Slot
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn-mini ${isTracked ? "tracked-pill" : "btn-track-pill"}`}
+                              disabled={isTracked}
+                              onClick={() => handleTrack(m.item_id, m.name)}
+                            >
+                              {isTracked ? "Tracked" : "+ Track"}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {subTab === "shops" && (
+            <div className="table-scroll">
+              <div className="shop-summary-bar">
+                <div style={{ display: "flex", gap: "12px", flexWrap: "wrap", alignItems: "center" }}>
+                  <span className="pill pill-online">
+                    Remaining Today: +{formatGP(shopRemainingProfit)} gp
+                  </span>
+                  <span className="pill pill-accent">
+                    Total Daily Route: +{formatGP(shopsQuery.data?.total_daily_profit ?? 0)} gp
+                  </span>
+                  <span className="muted">
+                    Cost: {formatGP(shopsQuery.data?.total_daily_cost ?? 0)} gp
+                  </span>
+                </div>
+                <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>
+                  <span className="muted tabular-nums" style={{ fontSize: "12px" }}>
+                    Reset in <strong>{formatDurationSeconds(resetSecs)}</strong> (00:00 UTC)
+                  </span>
+                  {completedShops.length > 0 && (
+                    <button type="button" className="btn-mini" onClick={resetShopsDone}>
+                      Reset Checks
+                    </button>
+                  )}
+                </div>
+              </div>
+              <table className="table scanner-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: "42px" }} className="center">Done</th>
+                    <th>Item &amp; NPC Shops</th>
+                    <th>Category</th>
+                    <th className="num">NPC Price</th>
+                    <th className="num">GE Sell</th>
+                    <th className="num">Daily Qty</th>
+                    <th className="num">Net / ea</th>
+                    <th className="num">Daily Profit</th>
+                    <th className="num">ROI %</th>
+                    <th className="num">Est. GP/hr</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {shopsQuery.isLoading ? (
+                    <tr><td colSpan={10} className="empty-cell">Loading shop runs...</td></tr>
+                  ) : filteredShops.length === 0 ? (
+                    <tr><td colSpan={10} className="empty-cell">No NPC shop items match these filters.</td></tr>
+                  ) : (
+                    filteredShops.map((s: ShopRunItem) => {
+                      const done = shopDoneSet.has(s.id);
+                      const isPos = s.daily_net_profit >= 0;
+                      return (
+                        <tr
+                          key={s.id}
+                          className={done ? "shop-row-done" : ""}
+                          onClick={() => onInspectItem(s.item_id, s.name)}
+                        >
+                          <td className="center" onClick={(e) => e.stopPropagation()}>
+                            <input
+                              type="checkbox"
+                              className="row-check"
+                              checked={done}
+                              onChange={() => toggleShopDone(s.id)}
+                              title="Mark shop run completed today"
+                            />
+                          </td>
+                          <td>
+                            <div className="scanner-item-wrap">
+                              {s.icon_url ? (
+                                <img src={s.icon_url} alt="" className="item-icon sm" loading="lazy" />
+                              ) : (
+                                <span className="item-icon sm placeholder" />
+                              )}
+                              <div>
+                                <div className="item-name">{s.name}</div>
+                                <div className="muted" style={{ fontSize: "11px" }}>{s.shops}</div>
+                              </div>
+                            </div>
+                          </td>
+                          <td><span className="pill pill-dim">{s.category}</span></td>
+                          <td className="num muted">{s.shop_price.toLocaleString()} gp</td>
+                          <td className="num">
+                            <span className="price-with-copy">
+                              {s.ge_price.toLocaleString()}
+                              <CopyGpButton value={s.ge_price} label={`GE sell ${s.name}`} />
+                            </span>
+                          </td>
+                          <td className="num">{s.daily_qty.toLocaleString()}</td>
+                          <td className={`num ${isPos ? "up" : "down"}`}>
+                            {isPos ? "+" : ""}{s.net_unit_profit.toLocaleString()}
+                          </td>
+                          <td className={`num ${isPos ? "profit-highlight" : "down"}`}>
+                            {isPos ? "+" : ""}{formatGP(s.daily_net_profit)}
+                          </td>
+                          <td className={`num ${isPos ? "up" : "down"}`}>{formatPct(s.roi_pct)}</td>
+                          <td className="num muted">{formatGP(s.gp_per_hour_est)}/hr</td>
                         </tr>
                       );
                     })
@@ -563,45 +1095,35 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
               <table className="table scanner-table">
                 <thead>
                   <tr>
-                    <th>Output Item &amp; Ingredients</th>
-                    <th className="num" title="Total Ingredient Cost">Input Cost</th>
-                    <th className="num" title="Output Sell Price">Output Price</th>
-                    <th className="num" title="2% GE Tax on Output">2% Tax</th>
-                    <th className="num" title="Net Profit per Craft after 2% Tax">Net / Craft</th>
-                    <th className="num">ROI %</th>
-                    <th className="num">24h Vol</th>
-                    <th className="num" title="Bottleneck 4h Craft Limit">4h Crafts</th>
-                    <th className="num" title="Net Profit × 4h Craft Limit">4h Max Profit</th>
+                    <th>Output &amp; Ingredients</th>
+                    {sortHeader("Tier", "deal_score", "center")}
+                    <th className="num">Input Cost</th>
+                    <th className="num">Output Price</th>
+                    <th className="num">2% Tax</th>
+                    {sortHeader("Net / Craft", "net_profit")}
+                    {sortHeader("ROI %", "roi")}
+                    {sortHeader("24h Vol", "volume")}
+                    <th className="num">4h Crafts</th>
+                    {sortHeader("4h Max Profit", "limit_profit")}
                     <th className="num">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {recipeQuery.isLoading ? (
-                    <tr>
-                      <td colSpan={10} className="empty-cell">
-                        Scanning crafting, potion &amp; combination arbitrage margins…
-                      </td>
-                    </tr>
+                    <tr><td colSpan={11} className="empty-cell">Loading recipes...</td></tr>
                   ) : filteredRecipes.length === 0 ? (
-                    <tr>
-                      <td colSpan={10} className="empty-cell">
-                        No profitable recipes match the current filters. Try lowering Min 24h Vol.
-                      </td>
-                    </tr>
+                    <tr><td colSpan={11} className="empty-cell">No profitable recipes match the current filters.</td></tr>
                   ) : (
                     filteredRecipes.map((r: ArbitrageRecipeItem) => {
                       const isTracked = trackedIds.has(r.output_item_id);
                       return (
-                        <tr
-                          key={r.output_item_id}
-                          onClick={() => onInspectItem(r.output_item_id, r.name)}
-                        >
-                          <td className="item-cell">
+                        <tr key={r.output_item_id} onClick={() => onInspectItem(r.output_item_id, r.name)}>
+                          <td>
                             <div className="scanner-item-wrap">
                               {r.icon_url ? (
-                                <img src={r.icon_url} alt="" className="item-icon" loading="lazy" />
+                                <img src={r.icon_url} alt="" className="item-icon sm" loading="lazy" />
                               ) : (
-                                <span className="item-icon placeholder" />
+                                <span className="item-icon sm placeholder" />
                               )}
                               <div>
                                 <span className="item-name">{r.name}</span>
@@ -613,27 +1135,21 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
                               </div>
                             </div>
                           </td>
+                          <td className="center"><DealBadge score={r.deal_score} tier={r.deal_tier} /></td>
                           <td className="num">{formatGP(r.total_cost)}</td>
-                          <td className="num">{formatGP(r.output_price)}</td>
+                          <td className="num">
+                            <span className="price-with-copy">
+                              {formatGP(r.output_price)}
+                              <CopyGpButton value={r.output_price} label={`Sell ${r.name}`} />
+                            </span>
+                          </td>
                           <td className="num muted">-{formatGP(r.tax)}</td>
                           <td className="num up">+{formatGP(r.net_profit)}</td>
                           <td className="num up">{formatPct(r.roi_pct)}</td>
-                          <td className="num">{formatGP(r.volume_24h)}
-                            {r.liquidity_rating && (
-                              <div
-                                style={{
-                                  fontSize: "10px",
-                                  color:
-                                    r.liquidity_rating === "High"
-                                      ? "var(--up)"
-                                      : r.liquidity_rating === "Medium"
-                                      ? "var(--warn)"
-                                      : "var(--fg-dim)",
-                                }}
-                              >
-                                {r.liquidity_rating}
-                                {r.est_fill_hours != null ? ` · ~${r.est_fill_hours}h` : ""}
-                              </div>
+                          <td className="num">
+                            <div>{formatGP(r.volume_24h)}</div>
+                            {r.est_fill_hours != null && (
+                              <div className="muted" style={{ fontSize: "10px" }}>~{r.est_fill_hours}h</div>
                             )}
                           </td>
                           <td className="num">{r.max_crafts_4h.toLocaleString()}</td>
@@ -642,17 +1158,15 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
                             <button
                               type="button"
                               className="btn-mini"
-                              title="Load into Flip Calculator"
                               onClick={() =>
-                                loadIntoCalc(r.name, r.total_cost, r.output_price, r.max_crafts_4h)
+                                loadIntoCalc(r.output_item_id, r.name, r.total_cost, r.output_price, r.max_crafts_4h)
                               }
                             >
-                              Calc
+                              Size
                             </button>
                             <button
                               type="button"
                               className="btn-mini btn-track-pill"
-                              title="Save to your Recipes & Crafting tab"
                               onClick={() => handleSaveArbitrageRecipe(r)}
                             >
                               + Recipe
@@ -677,40 +1191,61 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
         </section>
       </div>
 
-      <aside className="scanner-sidebar">
+      <aside>
         <section className="card calc-panel">
           <div className="card-head">
-            <h2 style={{ margin: 0 }}>GE Tax &amp; Flip Calculator</h2>
-            <span className="calc-badge">2% Tax</span>
+            <h2 style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+              <Icon name="calculator" size={15} /> Flip Calculator
+            </h2>
+            <span className="pill pill-accent">2% Tax</span>
           </div>
           <p className="calc-subtitle">
-            Calculates Grand Exchange net profit after the 2% seller tax (capped at 50M gp per item).
-            Supports RS3 shorthand like <code>250k</code>, <code>12.5m</code>, or <code>1.2b</code>.
+            Deducts the 2% GE seller tax (50M cap/item). Supports shorthand like <code>250k</code>,{" "}
+            <code>12.5m</code>, or <code>1.2b</code>.
           </p>
 
           <div className="calc-item-tag">{calcName}</div>
 
           <div className="calc-form">
             <label className="calc-field">
-              <span>Buy Offer Price (gp or 2.5m)</span>
+              <span>Available Bankroll (optional)</span>
               <input
                 type="text"
-                value={calcBuyRaw}
-                onChange={(e) => setCalcBuyRaw(e.target.value)}
-                placeholder="e.g. 1.5m"
+                value={bankrollRaw}
+                onChange={(e) => setBankrollRaw(e.target.value)}
+                placeholder="e.g. 250m"
               />
             </label>
             <label className="calc-field">
-              <span>Sell Target Price (gp or 2.6m)</span>
-              <input
-                type="text"
-                value={calcSellRaw}
-                onChange={(e) => setCalcSellRaw(e.target.value)}
-                placeholder="e.g. 1.6m"
-              />
+              <span>Buy Offer Price</span>
+              <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                <input
+                  type="text"
+                  style={{ flex: 1 }}
+                  value={calcBuyRaw}
+                  onChange={(e) => setCalcBuyRaw(e.target.value)}
+                  placeholder="e.g. 1.5m"
+                />
+                <CopyGpButton value={calcMetrics.buy} label="Buy offer" />
+              </div>
             </label>
             <label className="calc-field">
-              <span>Quantity / 4h Buy Limit</span>
+              <span>Sell Target Price</span>
+              <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                <input
+                  type="text"
+                  style={{ flex: 1 }}
+                  value={calcSellRaw}
+                  onChange={(e) => setCalcSellRaw(e.target.value)}
+                  placeholder="e.g. 1.6m"
+                />
+                <CopyGpButton value={calcMetrics.sell} label="Sell target" />
+              </div>
+            </label>
+            <label className="calc-field">
+              <span>
+                Quantity {calcLimit ? `(Limit: ${calcLimit.toLocaleString()})` : ""}
+              </span>
               <input
                 type="text"
                 value={calcQtyRaw}
@@ -722,11 +1257,14 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
 
           <div className="calc-results">
             <div className="calc-row">
-              <span>Break-Even Sell Price</span>
-              <strong>{calcMetrics.breakEvenSell.toLocaleString()} gp</strong>
+              <span>Break-Even Sell</span>
+              <strong style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                {calcMetrics.breakEvenSell.toLocaleString()} gp
+                <CopyGpButton value={calcMetrics.breakEvenSell} label="Break-even sell" />
+              </strong>
             </div>
             <div className="calc-row">
-              <span>2% GE Tax / Item</span>
+              <span>2% Tax / Item</span>
               <strong className="down">-{calcMetrics.taxPerItem.toLocaleString()} gp</strong>
             </div>
             <div className="calc-row">
@@ -736,13 +1274,22 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
                 {calcMetrics.netPerItem.toLocaleString()} gp ({formatPct(calcMetrics.roiPct)})
               </strong>
             </div>
+            {calcMetrics.maxAffordable != null && (
+              <div className="calc-row">
+                <span>Max Affordable</span>
+                <strong>{calcMetrics.maxAffordable.toLocaleString()}x</strong>
+              </div>
+            )}
             <div className="calc-divider" />
             <div className="calc-row">
-              <span>Total Capital Needed</span>
-              <strong>{formatGP(calcMetrics.totalCapital)} gp</strong>
+              <span>Capital Deployed</span>
+              <strong>
+                {formatGP(calcMetrics.totalCapital)} gp
+                {calcMetrics.bankrollPct != null ? ` (${calcMetrics.bankrollPct.toFixed(0)}%)` : ""}
+              </strong>
             </div>
             <div className="calc-row">
-              <span>Total GE Tax Paid</span>
+              <span>Total Tax Paid</span>
               <strong className="muted">-{formatGP(calcMetrics.totalTax)} gp</strong>
             </div>
             <div className="calc-row total">
@@ -753,6 +1300,19 @@ export default function ScannerView({ trackedIds, onInspectItem, showTooltips = 
               </strong>
             </div>
           </div>
+
+          {calcItemId && calcMetrics.buy > 0 && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ width: "100%", marginTop: "10px" }}
+              onClick={() =>
+                handleSendToGeSlot(calcItemId, calcName, calcMetrics.buy, calcMetrics.qty)
+              }
+            >
+              <Icon name="layers" size={14} /> Send Buy Offer to {activeAccount}
+            </button>
+          )}
         </section>
       </aside>
     </div>

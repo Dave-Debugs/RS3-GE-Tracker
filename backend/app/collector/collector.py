@@ -17,6 +17,7 @@ from ..config import (
     RETENTION_DAYS,
 )
 from ..db.repository import Repository, compute_ge_tax
+from ..services.events import EventBus
 
 log = logging.getLogger(__name__)
 
@@ -66,7 +67,7 @@ async def send_discord_webhook(webhook_url: str, title: str, description: str, c
                             "title": title,
                             "description": description,
                             "color": color,
-                            "footer": {"text": "RS3 GE Tracker v1.3"},
+                            "footer": {"text": "RS3 GE Tracker v2.1"},
                         }
                     ],
                 },
@@ -83,11 +84,13 @@ class Collector:
         client: RS3PriceClient,
         retention_days: int = RETENTION_DAYS,
         long_retention_days: int = LONG_RETENTION_DAYS,
+        event_bus: EventBus | None = None,
     ):
         self.repo = repo
         self.client = client
         self.retention_days = retention_days
         self.long_retention_days = long_retention_days
+        self.event_bus = event_bus
         self._backfilled_session: set[int] = set()
         self._long_backfilled_session: set[tuple[int, str]] = set()
         self._backfill_locks: dict[int, asyncio.Lock] = {}
@@ -214,6 +217,7 @@ class Collector:
             else None
         )
         deleted = await self.repo.delete_older_than(cutoff, long_cutoff)
+        await self.repo.prune_collection_runs(now - 30 * 86400)
         if deleted:
             log.info("Retention: deleted %d expired price rows", deleted)
         return deleted
@@ -291,21 +295,42 @@ class Collector:
                 if webhook_url:
                     await send_discord_webhook(
                         webhook_url,
-                        title=f"🔔 GE Price Alert: {item_name}",
+                        title=f"GE Price Alert: {item_name}",
                         description=msg,
                     )
 
                 deactivate = cooldown_min <= 0
                 await self.repo.trigger_alert(alert["id"], now, deactivate=deactivate)
+                await self.repo.log_alert_event(
+                    alert_id=alert["id"],
+                    event_type="alert",
+                    item_id=iid,
+                    item_name=item_name,
+                    title=f"Price Alert: {item_name}",
+                    message=msg,
+                    triggered_at=now,
+                )
+                if self.event_bus is not None:
+                    self.event_bus.publish("alert_triggered", {
+                        "alert_id": alert["id"],
+                        "item_id": iid,
+                        "item_name": item_name,
+                        "title": f"Price Alert: {item_name}",
+                        "message": msg,
+                        "triggered_at": now,
+                    })
 
-        slots = await self.repo.get_ge_slots()
+        slots = await self.repo.get_all_active_ge_slots()
         for slot in slots:
             if slot.get("empty") or slot.get("alerted_reset"):
                 continue
             if slot.get("limit_remaining_seconds", 1) == 0:
+                acc = slot.get("account_name") or "Main"
                 slot_idx = slot["slot_index"]
                 item_name = slot.get("name") or f"Item {slot.get('item_id')}"
-                msg = f"GE Slot #{slot_idx} ({item_name}) 4-hour buy limit has reset!"
+                prefix = f"[{acc}] " if acc != "Main" else ""
+                msg = f"{prefix}GE Slot #{slot_idx} ({item_name}) 4-hour buy limit has reset!"
+                title = f"{prefix}GE Slot #{slot_idx} Ready"
                 if toast is not None:
                     try:
                         toast("RS3 GE 4h Buy Limit Reset", msg)
@@ -314,11 +339,30 @@ class Collector:
                 if webhook_url:
                     await send_discord_webhook(
                         webhook_url,
-                        title=f"⏱️ 4h Buy Limit Reset — Slot #{slot_idx}",
+                        title=f"4h Buy Limit Reset - {prefix}Slot #{slot_idx}",
                         description=msg,
                         color=0x98C379,
                     )
-                await self.repo.mark_ge_slot_alerted(slot_idx)
+                await self.repo.mark_ge_slot_alerted(slot_idx, acc)
+                await self.repo.log_alert_event(
+                    alert_id=None,
+                    event_type="slot_reset",
+                    item_id=slot.get("item_id"),
+                    item_name=item_name,
+                    title=title,
+                    message=msg,
+                    triggered_at=now,
+                )
+                if self.event_bus is not None:
+                    self.event_bus.publish("slot_reset", {
+                        "account_name": acc,
+                        "slot_index": slot_idx,
+                        "item_id": slot.get("item_id"),
+                        "item_name": item_name,
+                        "title": title,
+                        "message": msg,
+                        "triggered_at": now,
+                    })
 
     async def run_cycle(self) -> dict:
         run_id = await self.repo.start_run()
@@ -372,6 +416,12 @@ class Collector:
         api_requests = self.client.request_count - start_requests
         await self.repo.finish_run(run_id, ok, inserted, skipped, deleted,
                              api_requests, error)
+        if self.event_bus is not None:
+            self.event_bus.publish("cycle_complete", {
+                "ok": ok,
+                "inserted": inserted,
+                "ts": int(time.time()),
+            })
         log.info("Cycle done ok=%s inserted=%d skipped=%d deleted=%d requests=%d",
                  ok, inserted, skipped, deleted, api_requests)
         return {"ok": ok, "inserted": inserted, "skipped": skipped,

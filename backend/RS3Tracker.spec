@@ -11,6 +11,7 @@ a = Analysis(
         'win11toast',
         'winrt',
         'aiosqlite',
+        'fastapi.sse',
         'uvicorn.logging',
         'uvicorn.loops',
         'uvicorn.loops.auto',

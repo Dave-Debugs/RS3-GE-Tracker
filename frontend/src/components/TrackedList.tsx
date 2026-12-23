@@ -1,9 +1,20 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
 import type { TrackedItem } from "../types";
-import { changeClass, formatGP, formatGPExact, formatPct, formatVolume, relativeTime } from "../lib/format";
+import {
+  changeClass,
+  formatGP,
+  formatGPExact,
+  formatPct,
+  formatVolume,
+  relativeTime,
+} from "../lib/format";
+import { readStorage, writeStorage } from "../lib/storage";
 import AlertModal from "./AlertModal";
 import GroupModal from "./GroupModal";
 import ItemTooltip from "./ItemTooltip";
+import Sparkline from "./Sparkline";
+import DealBadge from "./DealBadge";
+import Icon from "./Icons";
 
 interface Props {
   items: TrackedItem[];
@@ -17,11 +28,21 @@ interface Props {
   onFavorite: (id: number, fav: boolean) => void;
   onRemove: (id: number) => void;
   onSetGroup: (id: number, group: string) => void;
-  onTrack?: (item: { item_id: number }) => void;
-  onCreateCategory?: () => void;
+  onSendToSlot?: (item: TrackedItem) => void;
+  onTrack?: (item: { item_id: number; name?: string }) => void;
 }
 
-type SortField = "name" | "buy_price" | "sell_price" | "margin" | "net_profit" | "limit_profit_4h" | "volume_24h" | "change_24h" | "change_7d" | "trend";
+type SortField =
+  | "name"
+  | "deal_score"
+  | "buy_price"
+  | "sell_price"
+  | "net_profit"
+  | "limit_profit_4h"
+  | "volume_24h"
+  | "change_24h"
+  | "change_7d"
+  | "trend";
 
 const TREND_ICON: Record<string, string> = {
   "Strongly Rising": "▲▲",
@@ -54,15 +75,33 @@ export default function TrackedList({
   onFavorite,
   onRemove,
   onSetGroup,
+  onSendToSlot,
   onTrack,
 }: Props) {
   const [filter, setFilter] = useState("");
-  const [viewMode, setViewMode] = useState<"cards" | "grid">("cards");
-  const [sortField, setSortField] = useState<SortField>("name");
-  const [sortAsc, setSortAsc] = useState<boolean>(true);
+  const [viewMode, setViewMode] = useState<"grid" | "cards">(() =>
+    readStorage<"grid" | "cards">("watchlistView", "grid")
+  );
+  const [sortField, setSortField] = useState<SortField>("deal_score");
+  const [sortAsc, setSortAsc] = useState<boolean>(false);
 
   const [alertTarget, setAlertTarget] = useState<TrackedItem | null>(null);
   const [groupTarget, setGroupTarget] = useState<{ id: number; name: string } | null>(null);
+
+  useEffect(() => {
+    writeStorage("watchlistView", viewMode);
+  }, [viewMode]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setAlertTarget(null);
+        setGroupTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const handleSort = (field: SortField) => {
     if (sortField === field) {
@@ -74,21 +113,20 @@ export default function TrackedList({
   };
 
   const sortedAndFiltered = useMemo(() => {
-    let list = items.filter((i) =>
-      i.name.toLowerCase().includes(filter.toLowerCase())
-    );
+    const q = filter.trim().toLowerCase();
+    const list = q ? items.filter((i) => i.name.toLowerCase().includes(q)) : [...items];
 
     list.sort((a, b) => {
-      let valA: any = a[sortField];
-      let valB: any = b[sortField];
+      let valA: unknown = a[sortField];
+      let valB: unknown = b[sortField];
 
       if (valA == null) valA = sortField === "name" ? "" : -Infinity;
       if (valB == null) valB = sortField === "name" ? "" : -Infinity;
 
-      if (typeof valA === "string") {
+      if (typeof valA === "string" && typeof valB === "string") {
         return sortAsc ? valA.localeCompare(valB) : valB.localeCompare(valA);
       }
-      return sortAsc ? valA - valB : valB - valA;
+      return sortAsc ? Number(valA) - Number(valB) : Number(valB) - Number(valA);
     });
 
     return list;
@@ -109,26 +147,24 @@ export default function TrackedList({
     return sortedGroups.map((name) => ({ name, items: map.get(name)! }));
   }, [sortedAndFiltered]);
 
-  const renderSortIndicator = (field: SortField) => {
-    if (sortField !== field) return null;
-    return <span style={{ marginLeft: "4px", fontSize: "10px" }}>{sortAsc ? "▲" : "▼"}</span>;
-  };
+  const sortArrow = (field: SortField) =>
+    sortField === field ? (sortAsc ? " ▲" : " ▼") : "";
 
   const categoryTitle =
-    activeCategory === "__ALL__" ? "All Item Groups" : `Item Group: ${activeCategory}`;
+    activeCategory === "__ALL__" ? "All Groups" : activeCategory;
 
   return (
-    <section className="card tracked-card">
+    <section className="card">
       <div className="card-head">
         <div>
-          <h2 style={{ margin: 0, display: "inline-block" }}>
-            Tracked Items <span className="count-badge">{items.length}</span>
+          <h2 style={{ display: "inline-flex", alignItems: "center" }}>
+            Watchlist <span className="count-badge">{items.length}</span>
           </h2>
           <span className="muted" style={{ fontSize: "12px", marginLeft: "10px" }}>
             {categoryTitle}
           </span>
         </div>
-        <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
           {items.length > 2 && (
             <input
               className="mini-filter"
@@ -137,115 +173,130 @@ export default function TrackedList({
               onChange={(e) => setFilter(e.target.value)}
             />
           )}
-          <button
-            className="icon-btn"
-            onClick={() => setViewMode(viewMode === "cards" ? "grid" : "cards")}
-            title={viewMode === "cards" ? "Switch to Table View" : "Switch to Cards View"}
-            style={{ fontSize: "12px", border: "1px solid var(--card-border)", padding: "4px 8px" }}
-          >
-            {viewMode === "cards" ? "⊞ Grid" : "☰ Cards"}
-          </button>
+          <div className="seg">
+            <button
+              type="button"
+              className={`seg-btn ${viewMode === "grid" ? "active" : ""}`}
+              onClick={() => setViewMode("grid")}
+            >
+              Table
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${viewMode === "cards" ? "active" : ""}`}
+              onClick={() => setViewMode("cards")}
+            >
+              Rows
+            </button>
+          </div>
         </div>
       </div>
 
       {!items.length && (
-        <div className="empty-hint" style={{ textAlign: "center", padding: "32px 16px" }}>
-          <p style={{ fontSize: "15px", fontWeight: 600, margin: "0 0 6px" }}>
+        <div className="empty-hint" style={{ textAlign: "center", padding: "28px 16px" }}>
+          <p style={{ fontSize: "14px", fontWeight: 600, margin: "0 0 6px" }}>
             {activeCategory !== "__ALL__"
               ? `No items in group "${activeCategory}" yet`
-              : "Nothing tracked yet"}
+              : "Your watchlist is empty"}
           </p>
-          <p className="muted" style={{ margin: "0 0 16px", fontSize: "13px" }}>
-            Search an item above or click a popular item below to start tracking:
+          <p className="muted" style={{ margin: "0 0 14px", fontSize: "12.5px" }}>
+            Press <kbd className="kbd-hint">Ctrl K</kbd> to search any item or add a starter item:
           </p>
-          <div style={{ display: "flex", gap: "8px", justifyContent: "center", flexWrap: "wrap", maxWidth: "600px", margin: "0 auto" }}>
+          <div style={{ display: "flex", gap: "8px", justifyContent: "center", flexWrap: "wrap" }}>
             {STARTER_ITEMS.map((item) => (
               <button
                 key={item.item_id}
                 type="button"
-                className="btn btn-track"
-                style={{ fontSize: "12px", padding: "6px 12px", borderRadius: "999px" }}
-                onClick={() => onTrack && onTrack({ item_id: item.item_id })}
+                className="btn btn-track btn-sm"
+                onClick={() => onTrack?.({ item_id: item.item_id, name: item.name })}
               >
-                + {item.name}
+                <Icon name="plus" size={12} /> {item.name}
               </button>
             ))}
           </div>
         </div>
       )}
 
-      <div className="tracked-groups">
+      <div>
         {grouped.map((group) => {
           const totalVol = group.items.reduce((acc, i) => acc + (i.volume_24h || 0), 0);
           const avgChange =
-            group.items.reduce((acc, i) => acc + (i.change_24h || 0), 0) / (group.items.length || 1);
+            group.items.reduce((acc, i) => acc + (i.change_24h || 0), 0) /
+            (group.items.length || 1);
 
           return (
             <div key={group.name} className="tracked-group">
-              {activeCategory === "__ALL__" && (
+              {activeCategory === "__ALL__" && grouped.length > 1 && (
                 <div className="group-header">
                   <h3>{group.name}</h3>
                   <span className="group-stats muted">
-                    Vol: {formatVolume(totalVol)} · 24H:{" "}
+                    Vol {formatVolume(totalVol)} · 24H{" "}
                     <span className={changeClass(avgChange)}>{formatPct(avgChange)}</span>
                   </span>
                 </div>
               )}
 
               {viewMode === "grid" ? (
-                <div style={{ overflowX: "auto" }}>
-                  <table className="table" style={{ width: "100%", textAlign: "left", borderCollapse: "collapse", fontSize: "0.9em" }}>
+                <div className="table-scroll">
+                  <table className="table">
                     <thead>
-                      <tr style={{ borderBottom: "1px solid var(--card-border)" }}>
-                        <th style={{ width: "36px" }}>Chart</th>
-                        <th style={{ cursor: "pointer" }} onClick={() => handleSort("name")}>
-                          Item {renderSortIndicator("name")}
+                      <tr>
+                        <th style={{ width: "30px" }}></th>
+                        <th className="sortable" onClick={() => handleSort("name")}>
+                          Item{sortArrow("name")}
                         </th>
-                        <th style={{ cursor: "pointer", textAlign: "right" }} onClick={() => handleSort("buy_price")}>
-                          Buy {renderSortIndicator("buy_price")}
+                        <th className="center">24h</th>
+                        <th className="sortable center" onClick={() => handleSort("deal_score")}>
+                          Tier{sortArrow("deal_score")}
                         </th>
-                        <th style={{ cursor: "pointer", textAlign: "right" }} onClick={() => handleSort("sell_price")}>
-                          Sell {renderSortIndicator("sell_price")}
+                        <th className="sortable num" onClick={() => handleSort("buy_price")}>
+                          Insta-Buy{sortArrow("buy_price")}
                         </th>
-                        <th style={{ cursor: "pointer", textAlign: "right" }} onClick={() => handleSort("net_profit")}>
-                          Net / Item {renderSortIndicator("net_profit")}
+                        <th className="sortable num" onClick={() => handleSort("sell_price")}>
+                          Insta-Sell{sortArrow("sell_price")}
                         </th>
-                        <th style={{ cursor: "pointer", textAlign: "right" }} onClick={() => handleSort("limit_profit_4h")}>
-                          4h Limit Profit {renderSortIndicator("limit_profit_4h")}
+                        <th className="sortable num" onClick={() => handleSort("net_profit")}>
+                          Net / ea{sortArrow("net_profit")}
                         </th>
-                        <th style={{ cursor: "pointer", textAlign: "right" }} onClick={() => handleSort("volume_24h")}>
-                          24H Vol {renderSortIndicator("volume_24h")}
+                        <th className="sortable num" onClick={() => handleSort("limit_profit_4h")}>
+                          4h Profit{sortArrow("limit_profit_4h")}
                         </th>
-                        <th style={{ cursor: "pointer", textAlign: "right" }} onClick={() => handleSort("change_24h")}>
-                          24H {renderSortIndicator("change_24h")}
+                        <th className="sortable num" onClick={() => handleSort("volume_24h")}>
+                          Vol / Fill{sortArrow("volume_24h")}
                         </th>
-                        <th style={{ cursor: "pointer", textAlign: "center" }} onClick={() => handleSort("trend")}>
-                          Trend {renderSortIndicator("trend")}
+                        <th className="sortable num" onClick={() => handleSort("change_24h")}>
+                          24h%{sortArrow("change_24h")}
                         </th>
-                        <th style={{ textAlign: "right" }}>Actions</th>
+                        <th className="sortable center" onClick={() => handleSort("trend")}>
+                          Trend{sortArrow("trend")}
+                        </th>
+                        <th className="num">Actions</th>
                       </tr>
                     </thead>
                     <tbody>
                       {group.items.map((item) => {
+                        const trendCls = item.trend.includes("Rising")
+                          ? "up"
+                          : item.trend.includes("Falling")
+                          ? "down"
+                          : "neutral";
                         return (
                           <tr
                             key={item.item_id}
-                            style={{
-                              borderBottom: "1px solid var(--card-border)",
-                              background: focusedId === item.item_id ? "var(--accent-soft)" : "transparent",
-                              cursor: "pointer",
-                            }}
+                            className={focusedId === item.item_id ? "row-focused" : ""}
                             onClick={() => onFocus(item.item_id)}
                           >
                             <td>
                               <input
                                 type="checkbox"
+                                className="row-check"
+                                title="Plot on chart"
                                 checked={selectedIds.has(item.item_id)}
                                 onClick={(e) => e.stopPropagation()}
                                 onChange={() => onToggleChart(item.item_id)}
                               />
                             </td>
-                            <td style={{ padding: "0.55rem 0" }}>
+                            <td>
                               <ItemTooltip
                                 enabled={showTooltips}
                                 itemId={item.item_id}
@@ -258,70 +309,97 @@ export default function TrackedList({
                                 buyPrice={item.buy_price}
                                 sellPrice={item.sell_price}
                               >
-                                <span style={{ display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
                                   {item.icon_url ? (
-                                    <img src={item.icon_url} alt="" width="22" height="22" style={{ objectFit: "contain" }} />
+                                    <img src={item.icon_url} alt="" className="item-icon sm" loading="lazy" />
                                   ) : (
                                     <span className="item-icon sm placeholder" />
                                   )}
-                                  <span style={{ fontWeight: 600 }}>{item.name}</span>
+                                  <span style={{ fontWeight: 600, whiteSpace: "nowrap" }}>{item.name}</span>
                                 </span>
                               </ItemTooltip>
                             </td>
-                            <td style={{ textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
+                            <td className="center">
+                              <Sparkline data={item.sparkline} width={64} height={20} />
+                            </td>
+                            <td className="center">
+                              <DealBadge score={item.deal_score} tier={item.deal_tier} />
+                            </td>
+                            <td className="num" title={formatGPExact(item.buy_price)}>
                               {item.buy_price ? formatGP(item.buy_price) : "—"}
                             </td>
-                            <td style={{ textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
+                            <td className="num" title={formatGPExact(item.sell_price)}>
                               {item.sell_price ? formatGP(item.sell_price) : "—"}
                             </td>
                             <td
-                              style={{
-                                textAlign: "right",
-                                fontVariantNumeric: "tabular-nums",
-                                fontWeight: 700,
-                                color:
-                                  item.net_profit && item.net_profit > 0
-                                    ? "var(--up)"
-                                    : item.net_profit && item.net_profit < 0
-                                    ? "var(--down)"
-                                    : "inherit",
-                              }}
+                              className={`num ${
+                                item.net_profit && item.net_profit > 0
+                                  ? "up"
+                                  : item.net_profit && item.net_profit < 0
+                                  ? "down"
+                                  : ""
+                              }`}
+                              style={{ fontWeight: 700 }}
                             >
-                              {item.net_profit ? formatGP(item.net_profit) : "—"}
+                              {item.net_profit != null
+                                ? `${item.net_profit > 0 ? "+" : ""}${formatGP(item.net_profit)}`
+                                : "—"}
                             </td>
                             <td
-                              style={{
-                                textAlign: "right",
-                                fontVariantNumeric: "tabular-nums",
-                                fontWeight: 700,
-                                color:
-                                  item.limit_profit_4h && item.limit_profit_4h > 0
-                                    ? "var(--accent)"
-                                    : item.limit_profit_4h && item.limit_profit_4h < 0
-                                    ? "var(--down)"
-                                    : "var(--fg-dim)",
-                              }}
-                              title={item.buy_limit ? `Limit: ${item.buy_limit.toLocaleString()} / 4h` : "No buy limit data"}
+                              className={`num ${
+                                item.limit_profit_4h && item.limit_profit_4h > 0
+                                  ? "profit-highlight"
+                                  : item.limit_profit_4h && item.limit_profit_4h < 0
+                                  ? "down"
+                                  : "muted"
+                              }`}
+                              title={item.buy_limit ? `4h Limit: ${item.buy_limit.toLocaleString()}` : "Unknown limit"}
                             >
-                              {item.limit_profit_4h ? `${item.limit_profit_4h > 0 ? "+" : ""}${formatGP(item.limit_profit_4h)}` : "—"}
+                              {item.limit_profit_4h
+                                ? `${item.limit_profit_4h > 0 ? "+" : ""}${formatGP(item.limit_profit_4h)}`
+                                : "—"}
                             </td>
-                            <td style={{ textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
-                              {formatVolume(item.volume_24h)}
+                            <td className="num">
+                              <div>{formatVolume(item.volume_24h)}</div>
+                              {item.est_fill_hours != null && (
+                                <div className="muted" style={{ fontSize: "10px" }}>
+                                  ~{item.est_fill_hours}h
+                                </div>
+                              )}
                             </td>
-                            <td style={{ textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
-                              <span className={changeClass(item.change_24h)}>{formatPct(item.change_24h)}</span>
+                            <td className="num">
+                              <span className={changeClass(item.change_24h)}>
+                                {formatPct(item.change_24h)}
+                              </span>
                             </td>
-                            <td style={{ textAlign: "center" }}>
-                              <span className={`trend-tag ${item.trend.includes("Rising") ? "up" : item.trend.includes("Falling") ? "down" : "neutral"}`} style={{ fontSize: "10px", padding: "2px 6px" }}>
+                            <td className="center">
+                              <span className={`trend-tag ${trendCls}`}>
                                 {TREND_ICON[item.trend] ?? "◆"} {item.trend}
                               </span>
                             </td>
-                            <td style={{ textAlign: "right" }} onClick={(e) => e.stopPropagation()}>
-                              <div style={{ display: "flex", gap: "4px", justifyContent: "flex-end", alignItems: "center" }}>
+                            <td className="num actions-cell" onClick={(e) => e.stopPropagation()}>
+                              <div className="row-actions">
+                                {onSendToSlot && (
+                                  <button
+                                    type="button"
+                                    className="btn-mini"
+                                    title="Send buy offer to an open GE Slot"
+                                    onClick={() => onSendToSlot(item)}
+                                  >
+                                    Slot
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="icon-btn"
+                                  title="Set price alert"
+                                  onClick={() => setAlertTarget(item)}
+                                >
+                                  <Icon name="bell" size={14} />
+                                </button>
                                 <select
                                   className="group-select"
-                                  title="Item Group"
-                                  style={{ fontSize: "11px", padding: "2px 4px", maxWidth: "85px" }}
+                                  title="Move to group"
                                   value={item.group_name || "Default"}
                                   onChange={(e) => {
                                     if (e.target.value === "__NEW__") {
@@ -336,15 +414,22 @@ export default function TrackedList({
                                   ))}
                                   <option value="__NEW__">+ New…</option>
                                 </select>
-                                <button className="icon-btn" title="Set Price Alert" onClick={() => setAlertTarget(item)}>🔔</button>
                                 <button
-                                  className={"icon-btn" + (item.favorite ? " fav" : "")}
+                                  type="button"
+                                  className={`icon-btn ${item.favorite ? "fav" : ""}`}
                                   title={item.favorite ? "Unfavorite" : "Favorite"}
                                   onClick={() => onFavorite(item.item_id, !item.favorite)}
                                 >
-                                  ★
+                                  <Icon name="star" size={14} filled={item.favorite} />
                                 </button>
-                                <button className="icon-btn danger" title="Stop tracking" onClick={() => onRemove(item.item_id)}>✕</button>
+                                <button
+                                  type="button"
+                                  className="icon-btn danger"
+                                  title="Remove from watchlist"
+                                  onClick={() => onRemove(item.item_id)}
+                                >
+                                  <Icon name="close" size={14} />
+                                </button>
                               </div>
                             </td>
                           </tr>
@@ -364,31 +449,22 @@ export default function TrackedList({
                     return (
                       <div
                         key={item.item_id}
-                        className={
-                          "tracked-row" +
-                          (focusedId === item.item_id ? " focused" : "") +
-                          (selectedIds.has(item.item_id) ? "" : " dimmed")
-                        }
+                        className={`tracked-row ${focusedId === item.item_id ? "focused" : ""} ${
+                          selectedIds.has(item.item_id) ? "" : "dimmed"
+                        }`}
                         onClick={() => onFocus(item.item_id)}
                       >
                         <input
                           type="checkbox"
                           className="row-check"
-                          title="Show on chart"
                           checked={selectedIds.has(item.item_id)}
                           onClick={(e) => e.stopPropagation()}
                           onChange={() => onToggleChart(item.item_id)}
                         />
                         {item.icon_url ? (
-                          <img
-                            src={item.icon_url}
-                            alt=""
-                            className="item-icon"
-                            loading="lazy"
-                            onError={(e) => ((e.target as HTMLImageElement).style.visibility = "hidden")}
-                          />
+                          <img src={item.icon_url} alt="" className="item-icon sm" loading="lazy" />
                         ) : (
-                          <span className="item-icon placeholder" />
+                          <span className="item-icon sm placeholder" />
                         )}
                         <div className="tracked-name">
                           <ItemTooltip
@@ -412,14 +488,14 @@ export default function TrackedList({
                             {item.buy_limit ? ` · lim ${item.buy_limit.toLocaleString()}` : ""}
                           </span>
                         </div>
+                        <Sparkline data={item.sparkline} width={66} height={22} />
                         <div className="tracked-price" title={formatGPExact(item.current_price)}>
                           <div className="main-val">{formatGP(item.current_price)}</div>
                           <div className="sub">
-                            B: {item.buy_price ? formatGP(item.buy_price) : "—"} <br />
-                            S: {item.sell_price ? formatGP(item.sell_price) : "—"}
+                            B {item.buy_price ? formatGP(item.buy_price) : "—"} · S{" "}
+                            {item.sell_price ? formatGP(item.sell_price) : "—"}
                           </div>
                         </div>
-
                         <div className="tracked-price">
                           <div
                             className="main-val"
@@ -432,60 +508,46 @@ export default function TrackedList({
                                   : "inherit",
                             }}
                           >
-                            {item.net_profit ? `${item.net_profit > 0 ? "+" : ""}${formatGP(item.net_profit)}` : "—"}
+                            {item.net_profit != null
+                              ? `${item.net_profit > 0 ? "+" : ""}${formatGP(item.net_profit)}`
+                              : "—"}
                           </div>
-                          <div className="sub" title="Net profit per flip after 2% GE tax · 4h limit potential">
+                          <div className="sub">
                             {item.limit_profit_4h && item.limit_profit_4h > 0
                               ? `+${formatGP(item.limit_profit_4h)} / 4h`
-                              : "Margin (net)"}
+                              : "net margin"}
                           </div>
                         </div>
-
                         <div className="tracked-changes">
-                          <span className={changeClass(item.change_24h)} title="24-hour change">
-                            {formatPct(item.change_24h)}
-                          </span>
-                          <span className={changeClass(item.change_7d)} title="7-day change">
-                            {formatPct(item.change_7d)}
-                          </span>
+                          <span className={changeClass(item.change_24h)}>{formatPct(item.change_24h)}</span>
+                          <span className={changeClass(item.change_7d)}>{formatPct(item.change_7d)}</span>
                         </div>
-                        <span className={`trend-tag ${trendCls}`} title={item.trend}>
+                        <span className={`trend-tag ${trendCls}`}>
                           {TREND_ICON[item.trend] ?? "◆"} {item.trend}
                         </span>
                         <div className="row-actions" onClick={(e) => e.stopPropagation()}>
-                          <button className="icon-btn" title="Set Price Alert" onClick={() => setAlertTarget(item)}>
-                            🔔
-                          </button>
-                          <select
-                            className="group-select"
-                            title="Move to item group"
-                            value={item.group_name || "Default"}
-                            onChange={(e) => {
-                              if (e.target.value === "__NEW__") {
-                                setGroupTarget({ id: item.item_id, name: item.name });
-                              } else {
-                                onSetGroup(item.item_id, e.target.value);
-                              }
-                            }}
-                          >
-                            {allGroups.map((g) => (
-                              <option key={g} value={g}>{g}</option>
-                            ))}
-                            <option value="__NEW__">+ New Item Group…</option>
-                          </select>
+                          <DealBadge score={item.deal_score} tier={item.deal_tier} />
                           <button
-                            className={"icon-btn" + (item.favorite ? " fav" : "")}
-                            title={item.favorite ? "Unfavorite" : "Favorite"}
+                            type="button"
+                            className="icon-btn"
+                            title="Set price alert"
+                            onClick={() => setAlertTarget(item)}
+                          >
+                            <Icon name="bell" size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            className={`icon-btn ${item.favorite ? "fav" : ""}`}
                             onClick={() => onFavorite(item.item_id, !item.favorite)}
                           >
-                            ★
+                            <Icon name="star" size={14} filled={item.favorite} />
                           </button>
                           <button
+                            type="button"
                             className="icon-btn danger"
-                            title="Stop tracking"
                             onClick={() => onRemove(item.item_id)}
                           >
-                            ✕
+                            <Icon name="close" size={14} />
                           </button>
                         </div>
                       </div>
@@ -498,10 +560,6 @@ export default function TrackedList({
         })}
       </div>
 
-      <p className="muted legend-hint">
-        24H / 7D changes · checkbox = show on chart · click a row to view statistical details
-      </p>
-
       <AlertModal target={alertTarget} onClose={() => setAlertTarget(null)} />
       <GroupModal
         open={groupTarget !== null}
@@ -509,9 +567,7 @@ export default function TrackedList({
         itemName={groupTarget?.name ?? ""}
         onClose={() => setGroupTarget(null)}
         onSave={(id, group) => {
-          if (id) {
-            onSetGroup(id, group);
-          }
+          if (id) onSetGroup(id, group);
         }}
       />
     </section>

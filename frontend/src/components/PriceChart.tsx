@@ -1,58 +1,81 @@
 import { useEffect, useMemo, useRef } from "react";
-import * as echarts from "echarts";
-import type { Alert, ChartMode, PortfolioItem, PriceSeries } from "../types";
+import echarts from "../lib/echarts";
+import type { ChartInstance, ChartOption } from "../lib/echarts";
+import type { Alert, ChartMode, ChartStyle, PortfolioItem, PriceSeries, SubChartMode } from "../types";
 import { formatDateTime, formatGP, formatGPExact, formatPct } from "../lib/format";
+import Icon from "./Icons";
 
 const PALETTE = [
-  "#e8b64c", "#5ec8e5", "#e06c75", "#98c379", "#c678dd",
-  "#d19a66", "#61afef", "#56b6c2", "#f2777a", "#a7c080",
+  "#e8b64c", "#5ec8e5", "#e56a77", "#42be84", "#b88cff",
+  "#d19a66", "#61afef", "#56b6d4", "#f2777a", "#98c379",
 ];
 
 interface Props {
   series: PriceSeries[];
   mode: ChartMode;
-  showVolume: boolean;
+  chartStyle?: ChartStyle;
+  subMode: SubChartMode;
   showHighLow: boolean;
   showBollinger?: boolean;
   maKeys: string[];
-  dark: boolean;
+  themeName: string;
   alerts?: Alert[];
   portfolioItems?: PortfolioItem[];
   onToggleItem?: (itemId: number) => void;
   onFocusItem?: (itemId: number) => void;
 }
 
+function readThemePalette() {
+  const cs = getComputedStyle(document.documentElement);
+  const v = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+  return {
+    fg: v("--fg", "#e5e9f2"),
+    fgDim: v("--fg-dim", "#929cb2"),
+    grid: v("--card-border", "#232c3d"),
+    card: v("--card", "#151b26"),
+    bgSoft: v("--bg-soft", "#111620"),
+    accent: v("--accent", "#e8b64c"),
+    up: v("--up", "#42be84"),
+    down: v("--down", "#e56a77"),
+    info: v("--info", "#56b6d4"),
+    warn: v("--warn", "#e5b869"),
+  };
+}
+
 export default function PriceChart({
   series,
   mode,
-  showVolume,
+  chartStyle = "line",
+  subMode,
   showHighLow,
   showBollinger = false,
   maKeys,
-  dark,
+  themeName,
   alerts = [],
   portfolioItems = [],
   onToggleItem,
   onFocusItem,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
-  const chartRef = useRef<echarts.ECharts | null>(null);
+  const chartRef = useRef<ChartInstance | null>(null);
 
   const hasData = series.length > 0 && series.some((s) => s.points && s.points.length > 0);
+  const activeSub = series.length === 1 && subMode !== "none" ? subMode : "none";
 
   const option = useMemo(() => {
     return buildOption(
       series,
       mode,
-      showVolume,
+      chartStyle,
+      activeSub,
       showHighLow,
       showBollinger,
       maKeys,
-      dark,
+      themeName,
       alerts,
       portfolioItems
     );
-  }, [series, mode, showVolume, showHighLow, showBollinger, maKeys, dark, alerts, portfolioItems]);
+  }, [series, mode, chartStyle, activeSub, showHighLow, showBollinger, maKeys, themeName, alerts, portfolioItems]);
 
   useEffect(() => {
     if (!ref.current) return;
@@ -72,12 +95,12 @@ export default function PriceChart({
     });
     ro.observe(ref.current);
 
-    const t = setTimeout(() => {
+    const t = window.setTimeout(() => {
       chartRef.current?.resize();
-    }, 50);
+    }, 40);
 
     return () => {
-      clearTimeout(t);
+      window.clearTimeout(t);
       ro.disconnect();
     };
   }, [option, hasData]);
@@ -90,20 +113,20 @@ export default function PriceChart({
   }, []);
 
   return (
-    <div className="chart-wrapper" style={{ display: "flex", flexDirection: "column", gap: "8px", position: "relative" }}>
+    <div className="chart-wrapper">
       {hasData && series.length > 1 && (
         <div className="chart-legend-chips">
           {series.map((s, i) => {
-            const color = PALETTE[i % PALETTE.length];
+            const color = i === 0 ? readThemePalette().accent : PALETTE[i % PALETTE.length];
             return (
               <span
                 key={s.item_id}
                 className="chart-chip"
                 onClick={() => onFocusItem && onFocusItem(s.item_id)}
-                title={`Click to focus ${s.name}`}
+                title={`Focus ${s.name}`}
               >
                 <span className="chip-dot" style={{ background: color }} />
-                <span className="chip-label">{s.name}</span>
+                <span>{s.name}</span>
                 {onToggleItem && (
                   <button
                     type="button"
@@ -114,7 +137,7 @@ export default function PriceChart({
                     }}
                     title="Hide from chart"
                   >
-                    ✕
+                    <Icon name="close" size={11} />
                   </button>
                 )}
               </span>
@@ -124,17 +147,21 @@ export default function PriceChart({
       )}
 
       {!hasData && (
-        <div className="chart-empty" style={{ position: "absolute", inset: 0, zIndex: 10 }}>
+        <div className="chart-empty">
           <div>
-            <p className="chart-empty-title">No price data to display yet</p>
+            <p className="chart-empty-title">No price data loaded yet</p>
             <p className="chart-empty-sub">
-              Select items from your watchlist below or click any Top Mover to load chart history.
+              Select tracked items below or press <kbd className="kbd-hint">Ctrl K</kbd> to inspect any item.
             </p>
           </div>
         </div>
       )}
 
-      <div ref={ref} className="chart-canvas" style={{ opacity: hasData ? 1 : 0.15 }} />
+      <div
+        ref={ref}
+        className={`chart-canvas ${activeSub !== "none" ? "tall" : ""}`}
+        style={{ opacity: hasData ? 1 : 0.14 }}
+      />
     </div>
   );
 }
@@ -142,17 +169,18 @@ export default function PriceChart({
 function buildOption(
   seriesData: PriceSeries[],
   mode: ChartMode,
-  showVolume: boolean,
+  chartStyle: ChartStyle,
+  subMode: SubChartMode,
   showHighLow: boolean,
   showBollinger: boolean,
   maKeys: string[],
-  dark: boolean,
+  _themeName: string,
   alerts: Alert[],
   portfolioItems: PortfolioItem[]
-): echarts.EChartsOption {
-  const fg = dark ? "#c9cdd6" : "#2d3138";
-  const grid = dark ? "#2a2f3a" : "#e2e5ea";
+): ChartOption {
+  const c = readThemePalette();
   const single = seriesData.length === 1;
+  const hasSub = single && subMode !== "none";
 
   const baselines = new Map<number, number>();
   for (const s of seriesData) {
@@ -169,52 +197,52 @@ function buildOption(
     return price;
   };
 
-  const out: echarts.SeriesOption[] = [];
+  const out: NonNullable<ChartOption["series"]> = [];
   seriesData.forEach((s, i) => {
     if (!s.points || !s.points.length) return;
-    const color = PALETTE[i % PALETTE.length];
+    const color = i === 0 ? c.accent : PALETTE[i % PALETTE.length];
 
-    const markLines: any[] = [];
+    const markLines: Array<Record<string, unknown>> = [];
     if (single && mode === "price") {
       if (showBollinger && s.vwap && s.vwap > 0) {
         markLines.push({
           yAxis: s.vwap,
           name: `VWAP (${formatGP(s.vwap)})`,
-          lineStyle: { color: "#c678dd", type: "dashed", width: 1.4 },
+          lineStyle: { color: "#b88cff", type: "dashed", width: 1.3 },
           label: {
-            formatter: `VWAP: ${formatGP(s.vwap)}`,
-            color: "#c678dd",
+            formatter: `VWAP ${formatGP(s.vwap)}`,
+            color: "#b88cff",
             fontSize: 10,
             position: "insideStartBottom",
           },
         });
       }
 
-      const itemPortfolioLots = portfolioItems.filter((p) => p.item_id === s.item_id);
-      if (itemPortfolioLots.length > 0) {
-        const totalQty = itemPortfolioLots.reduce((acc, p) => acc + p.quantity, 0);
-        const totalCost = itemPortfolioLots.reduce((acc, p) => acc + p.quantity * p.buy_price_per_item, 0);
+      const lots = portfolioItems.filter((p) => p.item_id === s.item_id);
+      if (lots.length > 0) {
+        const totalQty = lots.reduce((acc, p) => acc + p.quantity, 0);
+        const totalCost = lots.reduce((acc, p) => acc + p.quantity * p.buy_price_per_item, 0);
         const avgBuy = totalQty > 0 ? Math.round(totalCost / totalQty) : 0;
         if (avgBuy > 0) {
           const breakEven = avgBuy >= 50 ? Math.ceil(avgBuy / 0.98) : avgBuy;
           markLines.push({
             yAxis: avgBuy,
-            name: `Portfolio Buy (${formatGP(avgBuy)})`,
-            lineStyle: { color: "#61afef", type: "dashed", width: 1.5 },
+            name: "Avg Buy",
+            lineStyle: { color: c.info, type: "dashed", width: 1.4 },
             label: {
-              formatter: `Avg Buy: ${formatGP(avgBuy)}`,
-              color: "#61afef",
+              formatter: `Avg Buy ${formatGP(avgBuy)}`,
+              color: c.info,
               fontSize: 10,
               position: "insideEndTop",
             },
           });
           markLines.push({
             yAxis: breakEven,
-            name: `Break-Even +2% Tax (${formatGP(breakEven)})`,
-            lineStyle: { color: "#e8b64c", type: "dotted", width: 1.5 },
+            name: "Break-Even (2% tax)",
+            lineStyle: { color: c.warn, type: "dotted", width: 1.4 },
             label: {
-              formatter: `Break-Even (2% Tax): ${formatGP(breakEven)}`,
-              color: "#e8b64c",
+              formatter: `Break-Even ${formatGP(breakEven)}`,
+              color: c.warn,
               fontSize: 10,
               position: "insideEndBottom",
             },
@@ -232,10 +260,10 @@ function buildOption(
         markLines.push({
           yAxis: al.threshold_price,
           name: `Alert ${al.condition} ${formatGP(al.threshold_price)}`,
-          lineStyle: { color: "#e06c75", type: "dashed", width: 1.2 },
+          lineStyle: { color: c.down, type: "dashed", width: 1.2 },
           label: {
-            formatter: `🔔 Alert ${al.condition} ${formatGP(al.threshold_price)}`,
-            color: "#e06c75",
+            formatter: `Alert ${al.condition} ${formatGP(al.threshold_price)}`,
+            color: c.down,
             fontSize: 10,
             position: "insideStartTop",
           },
@@ -243,142 +271,319 @@ function buildOption(
       }
     }
 
-    out.push({
-      name: s.name,
-      type: "line",
-      showSymbol: false,
-      connectNulls: true,
-      smooth: 0.15,
-      sampling: "lttb",
-      lineStyle: { width: 2, color },
-      itemStyle: { color },
-      emphasis: { focus: "series" },
-      areaStyle:
-        single && mode === "price"
-          ? { opacity: 0.12, color }
-          : undefined,
-      markLine:
-        markLines.length > 0
-          ? {
-              symbol: ["none", "none"],
-              silent: true,
-              data: markLines,
-            }
-          : undefined,
-      data: s.points
-        .filter((p) => p && p.timestamp)
-        .map((p) => [p.timestamp * 1000, val(s.item_id, p.average_price)]),
-    });
+    const useCandles = single && mode === "price" && chartStyle === "candles";
+    if (useCandles) {
+      let prevMid = s.points[0]?.average_price ?? 0;
+      const candleData = s.points
+        .filter((p) => p && p.timestamp && (p.high_price != null || p.low_price != null))
+        .map((p) => {
+          const hi = p.high_price ?? p.average_price ?? p.low_price ?? 0;
+          const lo = p.low_price ?? p.average_price ?? p.high_price ?? 0;
+          const top = Math.max(hi, lo);
+          const bot = Math.min(hi, lo);
+          const mid = p.average_price ?? (top + bot) / 2;
+          const rising = mid >= prevMid;
+          prevMid = mid;
+          return [p.timestamp * 1000, rising ? bot : top, rising ? top : bot, bot, top];
+        });
 
-    if (single && showHighLow && mode === "price") {
+      out.push({
+        name: "Bid-Ask Spread",
+        type: "candlestick",
+        xAxisIndex: 0,
+        yAxisIndex: 0,
+        barMaxWidth: 10,
+        itemStyle: {
+          color: c.up,
+          color0: c.down,
+          borderColor: c.up,
+          borderColor0: c.down,
+        },
+        data: candleData,
+      });
+
+      out.push({
+        name: `${s.name} (Mid)`,
+        type: "line",
+        xAxisIndex: 0,
+        yAxisIndex: 0,
+        showSymbol: false,
+        connectNulls: true,
+        lineStyle: { width: 1.3, color, opacity: 0.78 },
+        itemStyle: { color },
+        markLine: markLines.length
+          ? ({ symbol: ["none", "none"], silent: true, data: markLines } as never)
+          : undefined,
+        data: s.points
+          .filter((p) => p && p.timestamp)
+          .map((p) => [p.timestamp * 1000, val(s.item_id, p.average_price)]),
+      });
+    } else {
+      out.push({
+        name: s.name,
+        type: "line",
+        xAxisIndex: 0,
+        yAxisIndex: 0,
+        showSymbol: false,
+        connectNulls: true,
+        smooth: 0.14,
+        sampling: "lttb",
+        lineStyle: { width: 2, color },
+        itemStyle: { color },
+        emphasis: { focus: "series" },
+        areaStyle: single && mode === "price" ? { opacity: 0.11, color } : undefined,
+        markLine: markLines.length
+          ? ({ symbol: ["none", "none"], silent: true, data: markLines } as never)
+          : undefined,
+        data: s.points
+          .filter((p) => p && p.timestamp)
+          .map((p) => [p.timestamp * 1000, val(s.item_id, p.average_price)]),
+      });
+    }
+
+    if (single && showHighLow && mode === "price" && !useCandles) {
       out.push({
         name: "Instant buy (high)",
         type: "line",
+        xAxisIndex: 0,
+        yAxisIndex: 0,
         showSymbol: false,
         connectNulls: true,
-        lineStyle: { width: 1, type: "dashed", color: "#98c379" },
-        itemStyle: { color: "#98c379" },
-        data: s.points
-          .filter((p) => p && p.timestamp)
-          .map((p) => [p.timestamp * 1000, p.high_price]),
+        lineStyle: { width: 1, type: "dashed", color: c.up },
+        itemStyle: { color: c.up },
+        data: s.points.map((p) => [p.timestamp * 1000, p.high_price]),
       });
       out.push({
         name: "Instant sell (low)",
         type: "line",
+        xAxisIndex: 0,
+        yAxisIndex: 0,
         showSymbol: false,
         connectNulls: true,
-        lineStyle: { width: 1, type: "dashed", color: "#e06c75" },
-        itemStyle: { color: "#e06c75" },
-        data: s.points
-          .filter((p) => p && p.timestamp)
-          .map((p) => [p.timestamp * 1000, p.low_price]),
+        lineStyle: { width: 1, type: "dashed", color: c.down },
+        itemStyle: { color: c.down },
+        data: s.points.map((p) => [p.timestamp * 1000, p.low_price]),
       });
     }
 
-    if (single && showBollinger && mode === "price" && s.bollinger_bands && s.bollinger_bands.length > 0) {
+    if (single && showBollinger && mode === "price" && s.bollinger_bands?.length) {
       out.push({
         name: "Bollinger Upper (+2σ)",
         type: "line",
+        xAxisIndex: 0,
+        yAxisIndex: 0,
         showSymbol: false,
         connectNulls: true,
-        lineStyle: { width: 1.2, type: "dotted", color: "#56b6c2", opacity: 0.85 },
-        itemStyle: { color: "#56b6c2" },
+        lineStyle: { width: 1.1, type: "dotted", color: c.info, opacity: 0.9 },
+        itemStyle: { color: c.info },
         data: s.bollinger_bands.map((b) => [b.timestamp * 1000, b.upper]),
       });
       out.push({
         name: "Bollinger Lower (-2σ)",
         type: "line",
+        xAxisIndex: 0,
+        yAxisIndex: 0,
         showSymbol: false,
         connectNulls: true,
-        lineStyle: { width: 1.2, type: "dotted", color: "#56b6c2", opacity: 0.85 },
-        itemStyle: { color: "#56b6c2" },
+        lineStyle: { width: 1.1, type: "dotted", color: c.info, opacity: 0.9 },
+        itemStyle: { color: c.info },
         data: s.bollinger_bands.map((b) => [b.timestamp * 1000, b.lower]),
       });
     }
 
     if (single) {
-      for (const [j, key] of maKeys.entries()) {
+      maKeys.forEach((key, j) => {
         const ma = s.moving_averages?.[key];
-        if (!ma || !ma.length) continue;
-        const maColor = ["#c678dd", "#61afef", "#d19a66", "#56b6c2"][j % 4];
+        if (!ma?.length) return;
+        const maColor = ["#b88cff", c.info, c.warn, c.up][j % 4];
         out.push({
           name: `MA ${key}`,
           type: "line",
+          xAxisIndex: 0,
+          yAxisIndex: 0,
           showSymbol: false,
-          lineStyle: { width: 1.5, color: maColor, opacity: 0.9 },
+          lineStyle: { width: 1.4, color: maColor, opacity: 0.9 },
           itemStyle: { color: maColor },
-          data: ma
-            .filter((p) => p && p.timestamp)
-            .map((p) => [
-              p.timestamp * 1000,
-              mode === "percent" ? val(s.item_id, p.value) : p.value,
-            ]),
+          data: ma.map((p) => [p.timestamp * 1000, mode === "percent" ? val(s.item_id, p.value) : p.value]),
         });
-      }
+      });
     }
   });
 
-  if (single && showVolume && seriesData[0]?.points) {
-    out.push({
-      name: "Volume",
-      type: "bar",
-      xAxisIndex: 0,
-      yAxisIndex: 1,
-      itemStyle: { color: dark ? "#3d4657" : "#b9c2d0", opacity: 0.7 },
-      barMaxWidth: 6,
-      data: seriesData[0].points
-        .filter((p) => p && p.timestamp)
-        .map((p) => [p.timestamp * 1000, p.volume || 0]),
+  if (hasSub && seriesData[0]) {
+    const s0 = seriesData[0];
+    if (subMode === "volume") {
+      let prev = s0.points[0]?.average_price ?? 0;
+      out.push({
+        name: "Volume",
+        type: "bar",
+        xAxisIndex: 1,
+        yAxisIndex: 1,
+        barMaxWidth: 8,
+        data: s0.points.map((p) => {
+          const cur = p.average_price ?? prev;
+          const up = cur >= prev;
+          prev = cur;
+          return {
+            value: [p.timestamp * 1000, p.volume || 0],
+            itemStyle: { color: up ? c.up : c.down, opacity: 0.68 },
+          };
+        }),
+      });
+    } else if (subMode === "rsi" && s0.rsi_14) {
+      out.push({
+        name: "RSI (14)",
+        type: "line",
+        xAxisIndex: 1,
+        yAxisIndex: 1,
+        showSymbol: false,
+        lineStyle: { width: 1.6, color: c.accent },
+        itemStyle: { color: c.accent },
+        markLine: {
+          symbol: ["none", "none"],
+          silent: true,
+          data: [
+            { yAxis: 70, lineStyle: { color: c.down, type: "dashed", width: 1 }, label: { formatter: "70", color: c.down, fontSize: 10 } },
+            { yAxis: 30, lineStyle: { color: c.up, type: "dashed", width: 1 }, label: { formatter: "30", color: c.up, fontSize: 10 } },
+          ],
+        },
+        markArea: {
+          silent: true,
+          itemStyle: { color: c.fgDim, opacity: 0.06 },
+          data: [[{ yAxis: 30 }, { yAxis: 70 }]],
+        },
+        data: s0.rsi_14.map((pt) => [pt.timestamp * 1000, pt.value]),
+      });
+    } else if (subMode === "spread" && s0.net_spread) {
+      out.push({
+        name: "Net Spread (2% Tax)",
+        type: "bar",
+        xAxisIndex: 1,
+        yAxisIndex: 1,
+        barMaxWidth: 8,
+        data: s0.net_spread.map((pt) => ({
+          value: [pt.timestamp * 1000, pt.net],
+          itemStyle: { color: pt.net >= 0 ? c.up : c.down, opacity: 0.72 },
+        })),
+      });
+    }
+  }
+
+  const isSubDay = seriesData.some((s) => {
+    if (!s.points || s.points.length < 2) return false;
+    return s.points[s.points.length - 1].timestamp - s.points[0].timestamp <= 36 * 3600;
+  });
+
+  const formatXAxis = (value: number) => {
+    const d = new Date(value);
+    if (isSubDay) {
+      return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+    }
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  };
+
+  const grids: NonNullable<ChartOption["grid"]> = hasSub
+    ? [
+        { left: 78, right: 20, top: 24, height: "54%" },
+        { left: 78, right: 20, top: "68%", height: "19%" },
+      ]
+    : [{ left: 78, right: 20, top: 24, bottom: 52 }];
+
+  const xAxes: NonNullable<ChartOption["xAxis"]> = hasSub
+    ? [
+        {
+          type: "time",
+          gridIndex: 0,
+          axisLine: { lineStyle: { color: c.grid } },
+          axisLabel: { show: false },
+          splitLine: { show: false },
+        },
+        {
+          type: "time",
+          gridIndex: 1,
+          axisLine: { lineStyle: { color: c.grid } },
+          axisLabel: { color: c.fgDim, hideOverlap: true, formatter: formatXAxis },
+          splitLine: { show: false },
+        },
+      ]
+    : [
+        {
+          type: "time",
+          gridIndex: 0,
+          axisLine: { lineStyle: { color: c.grid } },
+          axisLabel: { color: c.fgDim, hideOverlap: true, formatter: formatXAxis },
+          splitLine: { show: false },
+        },
+      ];
+
+  const yAxes: NonNullable<ChartOption["yAxis"]> = [
+    {
+      type: "value",
+      gridIndex: 0,
+      scale: true,
+      axisLabel: {
+        color: c.fgDim,
+        formatter: (v: number) => (mode === "percent" ? `${v > 0 ? "+" : ""}${v}%` : formatGP(v)),
+      },
+      splitLine: { lineStyle: { color: c.grid } },
+    },
+  ];
+
+  if (hasSub) {
+    yAxes.push({
+      type: "value",
+      gridIndex: 1,
+      min: subMode === "rsi" ? 0 : undefined,
+      max: subMode === "rsi" ? 100 : undefined,
+      splitNumber: 2,
+      name: subMode === "volume" ? "Vol" : subMode === "rsi" ? "RSI" : "Net Margin",
+      nameTextStyle: { color: c.fgDim, fontSize: 10, padding: [0, 0, 0, 6] },
+      axisLabel: {
+        color: c.fgDim,
+        fontSize: 10,
+        formatter: (v: number) => (subMode === "rsi" ? String(Math.round(v)) : formatGP(v)),
+      },
+      splitLine: { lineStyle: { color: c.grid, opacity: 0.6 } },
     });
   }
 
   return {
     backgroundColor: "transparent",
     animation: false,
-    textStyle: { color: fg },
+    textStyle: { color: c.fg },
     legend: { show: false },
-    grid: {
-      left: 80,
-      right: showVolume && single ? 65 : 20,
-      top: 30,
-      bottom: 55,
-    },
+    grid: grids,
+    axisPointer: { link: [{ xAxisIndex: "all" }] },
     tooltip: {
       trigger: "axis",
-      backgroundColor: dark ? "#1c202a" : "#ffffff",
-      borderColor: grid,
-      textStyle: { color: fg, fontSize: 12 },
-      formatter: (params: any) => {
+      backgroundColor: c.card,
+      borderColor: c.grid,
+      textStyle: { color: c.fg, fontSize: 12 },
+      formatter: (params: unknown) => {
         const list = Array.isArray(params) ? params : [params];
         if (!list.length) return "";
-        const ts = list[0].value[0];
-        let html = `<b>${formatDateTime(ts / 1000)}</b><br/>`;
-        for (const p of list) {
+        const first = list[0] as { value: [number, number] };
+        let html = `<b>${formatDateTime(first.value[0] / 1000)}</b><br/>`;
+        for (const item of list) {
+          const p = item as { value: number[]; seriesName: string; marker: string; seriesType?: string };
+          if (p.seriesName === "Bid-Ask Spread" && Array.isArray(p.value) && p.value.length >= 5) {
+            const lo = Number(p.value[3]);
+            const hi = Number(p.value[4]);
+            const spread = hi - lo;
+            html += `${p.marker} Instant Buy: <b>${formatGPExact(hi)}</b><br/>`;
+            html += `${p.marker} Instant Sell: <b>${formatGPExact(lo)}</b><br/>`;
+            html += `<span style="opacity:0.8">Gross Spread: <b>${formatGPExact(spread)}</b></span><br/>`;
+            continue;
+          }
           if (p.value[1] == null) continue;
           const v = p.value[1];
           const text =
             p.seriesName === "Volume"
-              ? Math.round(v).toLocaleString() + " traded"
+              ? `${Math.round(v).toLocaleString()} traded`
+              : p.seriesName === "RSI (14)"
+              ? v.toFixed(1)
+              : p.seriesName.startsWith("Net Spread")
+              ? `${v >= 0 ? "+" : ""}${formatGPExact(v)}`
               : mode === "percent" && !p.seriesName.startsWith("Instant") && !p.seriesName.startsWith("Bollinger")
               ? formatPct(v)
               : formatGPExact(v);
@@ -387,65 +592,23 @@ function buildOption(
         return html;
       },
     },
-    axisPointer: { link: [{ xAxisIndex: "all" }] },
-    xAxis: {
-      type: "time",
-      axisLine: { lineStyle: { color: grid } },
-      axisLabel: {
-        color: fg,
-        hideOverlap: true,
-        formatter: (value: number) => {
-          const d = new Date(value);
-          const isSubDay = seriesData.some((s) => {
-            if (!s.points || s.points.length < 2) return false;
-            const first = s.points[0]?.timestamp || 0;
-            const last = s.points[s.points.length - 1]?.timestamp || 0;
-            return (last - first) <= 36 * 3600;
-          });
-          if (isSubDay) {
-            return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
-          }
-          return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-        },
-      },
-      splitLine: { show: false },
-    },
-    yAxis: [
-      {
-        type: "value",
-        scale: true,
-        name: mode === "percent" ? "% Change" : "Price (GP)",
-        nameTextStyle: { color: fg, fontWeight: 700, fontSize: 11, padding: [0, 0, 4, 0] },
-        axisLabel: {
-          color: fg,
-          formatter: (v: number) => (mode === "percent" ? `${v > 0 ? "+" : ""}${v}%` : `${formatGP(v)} gp`),
-        },
-        splitLine: { lineStyle: { color: grid } },
-      },
-      {
-        type: "value",
-        show: showVolume && single,
-        name: "Volume",
-        nameTextStyle: { color: fg, fontWeight: 700, fontSize: 11, padding: [0, 0, 4, 0] },
-        axisLabel: { color: fg, formatter: (v: number) => formatGP(v) },
-        splitLine: { show: false },
-      },
-    ],
+    xAxis: xAxes,
+    yAxis: yAxes,
     dataZoom: [
-      { type: "inside", xAxisIndex: 0, filterMode: "none" },
+      { type: "inside", xAxisIndex: hasSub ? [0, 1] : [0], filterMode: "none" },
       {
         type: "slider",
-        xAxisIndex: 0,
-        height: 20,
+        xAxisIndex: hasSub ? [0, 1] : [0],
+        height: 18,
         bottom: 6,
-        left: 80,
-        right: showVolume && single ? 65 : 20,
+        left: 78,
+        right: 20,
         showDetail: false,
-        borderColor: grid,
-        backgroundColor: dark ? "#161a22" : "#f2f4f7",
-        fillerColor: dark ? "rgba(232,182,76,0.12)" : "rgba(90,120,200,0.12)",
-        handleStyle: { color: "#e8b64c" },
-        textStyle: { color: fg },
+        borderColor: c.grid,
+        backgroundColor: c.bgSoft,
+        fillerColor: "rgba(128, 128, 128, 0.16)",
+        handleStyle: { color: c.accent },
+        textStyle: { color: c.fgDim },
       },
     ],
     series: out,

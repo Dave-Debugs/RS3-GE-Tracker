@@ -3,14 +3,23 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..config import ALLOWED_RANGES
-from ..db.repository import Repository
+from ..db.repository import Repository, compute_ge_tax
 from ..deps import get_repo
-from ..services.analytics import bollinger_bands, compute_vwap, downsample, merge_sources, moving_average
+from ..services.analytics import (
+    bollinger_bands,
+    compute_rsi,
+    compute_spread_series,
+    compute_vwap,
+    downsample,
+    merge_sources,
+    moving_average,
+)
 from .helpers import range_to_since
 
 router = APIRouter(prefix="/api/prices", tags=["prices"])
 
 MA_WINDOWS = {"1h": 3600, "6h": 6 * 3600, "24h": 24 * 3600, "7d": 7 * 86400}
+
 
 @router.get("/{item_id}")
 async def price_history(
@@ -61,6 +70,9 @@ async def price_history(
     bb_window = 3600 if range in ("1h", "6h") else (24 * 3600 if range in ("24h", "7d") else 7 * 86400)
     bb_full = bollinger_bands(merged, bb_window, 2.0)
     bb_windowed = [p for p in bb_full if p["timestamp"] >= since]
+    rsi_full = compute_rsi(merged, 14)
+    rsi_windowed = [p for p in rsi_full if p["timestamp"] >= since]
+    spread_windowed = compute_spread_series(charted, compute_ge_tax)
 
     return {
         "item_id": item_id,
@@ -79,4 +91,6 @@ async def price_history(
         ],
         "moving_averages": mas,
         "bollinger_bands": bb_windowed,
+        "rsi_14": rsi_windowed,
+        "net_spread": spread_windowed,
     }

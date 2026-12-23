@@ -15,6 +15,7 @@ class SettingsUpdate(BaseModel):
     theme: str | None = None
     default_chart_range: str | None = None
     show_item_tooltips: str | None = None
+    sound_alerts: str | None = None
     user_agent: str | None = None
     collector_autostart: str | None = None
     discord_webhook_url: str | None = None
@@ -24,9 +25,10 @@ class WebhookTestRequest(BaseModel):
 
 VALIDATORS = {
     "update_interval_minutes": lambda v: v in ALLOWED_INTERVALS,
-    "theme": lambda v: v in {"dark", "light", "nox", "prif"},
+    "theme": lambda v: v in {"dark", "light", "nox", "prif", "arch"},
     "default_chart_range": lambda v: v in ALLOWED_RANGES,
     "show_item_tooltips": lambda v: v in {"true", "false"},
+    "sound_alerts": lambda v: v in {"true", "false"},
     "user_agent": lambda v: 10 <= len(v) <= 300,
     "collector_autostart": lambda v: v in {"true", "false"},
     "discord_webhook_url": lambda v: v == "" or v.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")),
@@ -78,8 +80,8 @@ async def test_webhook(
         raise HTTPException(400, "No Discord webhook URL provided")
     ok = await send_discord_webhook(
         url,
-        title="✅ RS3 GE Tracker Webhook Connected",
-        description="Your Discord webhook is configured and ready to receive price alerts and 4h GE buy limit reset notifications!",
+        title="RS3 GE Tracker Webhook Connected",
+        description="Discord webhook connected. Price alerts and 4h GE limit resets will post here.",
         color=0x98C379,
     )
     if not ok:
